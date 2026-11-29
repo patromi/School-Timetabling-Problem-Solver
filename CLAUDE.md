@@ -104,7 +104,9 @@ Pracuj etapami. Przed rozpoczęciem etapu przedstaw krótki plan plików i inter
 > **Domyślna konfiguracja (18.10.2026, issue #82, „konfiguracja 5”):** UCB (`c = 0.02`, `alpha = 0.02`,
 > nagroda binarna, perturbacje poza pulą selektora), SA z temperaturą startową 1e-2 kosztu startowego
 > (`AutoSAAcceptance`), heurystyka `repair_clash` w puli, start zachłanny `build_greedy`. W eksperymencie
-> na 10 seedach dała 25/30 planów wykonalnych na BR-SA-00, GR-H1-97 i GR-PA-08 (bazowo 13/30).
+> na 10 seedach dała 25/30 planów wykonalnych na BR-SA-00, GR-H1-97 i GR-PA-08 (bazowo 13/30) —
+> **wynik nieaktualny:** liczony ewaluatorem sprzed PR #90, niezgodnym z HSEval na GR-H1-97 i GR-PA-08
+> (zob. „Zgodność ewaluatora z HSEval” niżej); wiarygodna jest tylko część dla BR-SA-00.
 > Wyniki i wykresy: `data/results/report_final/`. Konfigurację sprzed tej pracy przywraca jedna flaga
 > `experiments.py --preset bazowy` (SA 1e-3, start losowy, perturbacje w puli selektora, UCB alpha 0.08,
 > bez `repair_clash`); każdy z tych elementów ma też osobną flagę. Skrót `sa` w kolumnie `acceptance`
@@ -115,13 +117,27 @@ Pracuj etapami. Przed rozpoczęciem etapu przedstaw krótki plan plików i inter
 > epsilon-greedy, 0.02 dla UCB (`TUNED_SA_T0`), **bez perturbacji** (`--perturbations` je włącza),
 > `idle_limit` = 6000 (wyznacza już tylko progi stanów UCB i wyzwalacz LLM). UCB bez zmian: c = 0.02,
 > alpha = 0.02, bonus 0.1, 6 stanów. Poprzednie ustawienia przywraca `--preset przed_strojeniem`.
-> Wnioski: `docs/wnioski_strojenie_2026-11-24.md`.
+> Wnioski: `docs/wnioski_strojenie_2026-11-24.md`. Strojenie objęło GR-PA-08, GR-H1-97 i ZA-LW-09, liczone
+> wtedy niezgodnie z HSEval — wybór parametrów warto potwierdzić po powtórzeniu przebiegów.
 >
 > **Nagroda leksykograficzna (24.11.2026, opcja, nie domyślna):** cel to najpierw koszt twardy, potem
 > miękki, a nagroda binarna nie odróżnia poprawy twardej od miękkiej (UCB głodził `repair_clash`).
 > `run_lahc(reward_mode="lex")` / selektor `ucb-lex` w `experiments.py`: w stanie niewykonalnym 1 za
 > mniej naruszeń twardych, 0.1 za samą poprawę miękką, w wykonalnym jak binarna. Test w trzeciej
 > rundzie `tune_selector.py` (`TUNE_V3=1`); domyślną zmieniamy dopiero po wynikach.
+>
+> **Zgodność ewaluatora z HSEval (29.11.2026, PR #90) — DoD etapu 2 spełnione.** Porównanie kosztu
+> *per ograniczenie* z raportem HSEval 2.14 (`scripts/verify_evaluator_hseval.py`): 125/125 rozwiązań
+> zgodnych na wszystkich 25 instancjach (losowe ×2, zachłanne, po solverze, niepełne); wynik w
+> `data/results/hseval_parity/`. Naprawione wtedy: parser pomijał `<Event><ResourceGroups>` (klasy znikały
+> z lekcji w GR-* i NL-KP-03/05); `AvoidUnavailableTimes` pomijało `<TimeGroups>` (KS-PR-11, GR-*); punkty
+> zastosowania liczone jako zbiór zamiast z krotnością; `LimitWorkload` liczony inaczej niż w KHE;
+> konstruktor nie dzielił zdarzeń dłuższych niż dzień (ZA-LW-09 dawał plany odrzucane przez HSEval);
+> walidator ucinał objective do 99999. **Wyniki sprzed 29.11.2026 na GR-H1-97, GR-PA-08, GR-P3-10,
+> KS-PR-11 i ZA-LW-09 są niezgodne z HSEval i do powtórzenia** (m.in. `static_v2/*`, EXP-L1, `tuning*/`,
+> `final_c*`, `feasibility_*`); na pozostałych instancjach koszty się nie zmieniły (na ZA-WD-09 zmienił
+> się tylko podział jednego zdarzenia w konstruktorze). Po każdej zmianie ewaluatora uruchom skrypt
+> weryfikacji — test jednostkowy nie zastąpi porównania z HSEval na prawdziwych instancjach.
 
 Obecnie zaimplementowany pipeline to construct + Late Acceptance Hill Climbing (LAHC), czyli **etap
 przejściowy sprzed powyższej specyfikacji** — nie ma jeszcze selektora RL (Etap 6) ani generatora LLM
@@ -156,7 +172,18 @@ uv run mypy src/                           # type check (strict mode)
 uv run ruff check src/                     # lint
 uv run ruff format src/                    # format
 uv run pre-commit run --all-files          # run all pre-commit hooks manually
+
+docker build -t khe-validator tools/khe    # build HSEval (needs Docker Desktop running; WSL has no gcc)
+uv run python scripts/verify_evaluator_hseval.py           # evaluator vs HSEval, per constraint, all instances (~9 min)
+uv run python scripts/verify_evaluator_hseval.py GR-PA-08 -s 5   # selected instances, 5 s solver run
 ```
+
+HSEval facts worth knowing: `hseval -c op:report constraints: <file>` gives the per-constraint/per-point XML
+report (what `src/validator.py` uses; strip the CGI headers before parsing). `hseval -r` is broken in 2.14
+("writable placeholder soln"), and the `-tc` table caps the objective at 99999. HSEval rejects archives with
+incomplete `<MetaData>` or constraints out of schema order. Where HSEval and the written spec disagree
+(e.g. `LimitWorkload` rounding), we follow HSEval and cite the KHE source in a comment — its sources are in
+the `builder` stage of `tools/khe/Dockerfile` (`docker build --target builder -t khe-builder tools/khe`).
 
 Pre-commit hooks (`.pre-commit-config.yaml`) run ruff (fix + format), mypy, and a branch-name check
 (`scripts/check_branch_name.py`) on every commit. **Branches must be named `issue#<number>[-description]`**
@@ -191,18 +218,28 @@ Module responsibilities inside `src/`:
   `Constraint` keeps type-specific parameters in a generic `params: dict` rather than per-type fields, since
   XHSTT defines 16 constraint types and explicitly allows extension.
 - `parser.py` — parses XHSTT archive XML (`<HighSchoolTimetableArchive>`) into `Instance`/`SolutionGroup` objects.
+  An Event's `<ResourceGroups>` are expanded into preassigned, role-less `EventResource`s (GR-*, NL-KP-03/05
+  attach classes to lessons only this way).
 - `construct.py` — greedy initial-solution builder; fills every unassigned time/resource slot arbitrarily but
   structurally validly (respects `SplitEventsConstraint` bounds, resource types, non-overflowing time spans).
+  An event longer than any day is split into pieces that have a valid start (ZA-LW-09, ZA-WD-09).
 - `moves.py` — local-search moves (`time_reassign_move`, `time_swap_move`, `resource_reassign_move`) used by
   LAHC. Each returns a *new* `Solution` built via `dataclasses.replace` + structural sharing rather than a deep
   copy — deep-copying the whole solution was profiled as a major hot spot on large instances.
 - `lahc.py` — Late Acceptance Hill Climbing search loop (Burke & Bykov).
-- `evaluator_ref.py` — the reference cost evaluator: one `_evaluate_*_constraint` function per XHSTT constraint
-  type, dispatched by `evaluate_constraint`; `total_cost` combines them lexicographically
-  (`infeasibility * 1_000_000 + objective`, so any Required-constraint violation dominates all objective cost).
-  Heavily uses `functools.lru_cache` keyed off `id(instance)` (via an in-process `_INSTANCE_REGISTRY`) to avoid
-  recomputing static per-instance data (event group membership, valid start times, etc.) on every evaluation —
-  these functions get called hundreds of thousands of times per LAHC run.
+- `evaluator_ref/` — the reference cost evaluator (package): one `_evaluate_*_constraint` function per XHSTT
+  constraint type (`constraints.py`), dispatched by `evaluate_constraint`; `total_cost` combines them
+  lexicographically (`infeasibility * 1_000_000 + objective`, so any Required-constraint violation dominates all
+  objective cost). Matches HSEval point for point (see the HSEval note above). Points of application count
+  **with multiplicity** (`_resource_point_counts` / `_event_point_counts`): a resource or event selected twice by
+  AppliesTo is charged twice, as in HSEval; `_resources_in_applies_to` / `_events_in_applies_to` are the
+  de-duplicated sets, for membership tests only. Any rule change here must be mirrored in `incremental.py` /
+  `evaluation_index.py` (the delta engine reimplements each deviation). Heavily uses `functools.lru_cache`
+  keyed off `id(instance)` (via an in-process `_INSTANCE_REGISTRY`) to avoid recomputing static per-instance
+  data (event group membership, valid start times, etc.) on every evaluation — these functions get called
+  hundreds of thousands of times per LAHC run.
+- `validator.py` — runs HSEval (local binary, WSL or the `khe-validator` Docker image) on an exported solution;
+  `HSEvalResult` carries exact infeasibility/objective and `constraint_costs` per constraint.
 - `xml_writer.py` — renders `Solution`/`SolutionGroup` back into XHSTT-compliant XML, and can slice a single
   `<Instance>` out of a multi-instance archive for standalone submission.
 - `html_report.py` — renders a human-readable timetable grid + constraint scoring page from a solved instance.
