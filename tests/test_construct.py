@@ -313,3 +313,44 @@ def test_build_greedy_is_deterministic_given_the_same_seed():
     a = build_greedy(instance, random.Random(3))
     b = build_greedy(instance, random.Random(3))
     assert a == b
+
+
+# Two days of three periods; E1 lasts five periods and no SplitEventsConstraint
+# covers it, so in one piece it fits no day (issue #90, ZA-LW-09 / ZA-WD-09).
+LONGER_THAN_A_DAY_ARCHIVE = """<HighSchoolTimetableArchive>
+  <Instances>
+    <Instance Id="I1">
+      <MetaData><Name>Test</Name></MetaData>
+      <Times>
+        <TimeGroups>
+          <Day Id="D1"><Name>D1</Name></Day>
+          <Day Id="D2"><Name>D2</Name></Day>
+        </TimeGroups>
+        <Time Id="A1"><Name>A1</Name><Day Reference="D1"/></Time>
+        <Time Id="A2"><Name>A2</Name><Day Reference="D1"/></Time>
+        <Time Id="A3"><Name>A3</Name><Day Reference="D1"/></Time>
+        <Time Id="B1"><Name>B1</Name><Day Reference="D2"/></Time>
+        <Time Id="B2"><Name>B2</Name><Day Reference="D2"/></Time>
+        <Time Id="B3"><Name>B3</Name><Day Reference="D2"/></Time>
+      </Times>
+      <Resources><ResourceTypes></ResourceTypes><ResourceGroups></ResourceGroups></Resources>
+      <Events>
+        <EventGroups></EventGroups>
+        <Event Id="E1"><Name>E1</Name><Duration>5</Duration><Resources></Resources></Event>
+      </Events>
+      <Constraints></Constraints>
+    </Instance>
+  </Instances>
+</HighSchoolTimetableArchive>"""
+
+
+def test_build_initial_splits_an_event_longer_than_any_day_into_placeable_pieces() -> None:
+    from src.evaluator_ref import valid_start_time_ids
+
+    instance = parse_archive(LONGER_THAN_A_DAY_ARCHIVE)[0]
+    for seed in range(5):
+        solution = build_initial(instance, random.Random(seed))
+        pieces = [se for se in solution.events if se.event_ref == "E1"]
+        assert sorted(se.duration or 0 for se in pieces) == [2, 3]
+        for se in pieces:
+            assert se.time_ref in valid_start_time_ids(instance, se.duration or 1)

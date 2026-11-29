@@ -29,7 +29,30 @@ def _split_duration_bounds(instance: Instance, event: Event) -> tuple[int, int]:
        treat that duration as forbidden and step down to the next valid size.
        Handles instances like AU-SA-96 where splitting is implied by
        PreferTimesConstraint rather than stated directly.
-    3. Fallback: single piece covering the whole duration."""
+    3. Fallback: single piece covering the whole duration.
+
+    Whatever the source, no piece may be longer than the longest span that
+    has a valid start (see `_longest_placeable_duration`)."""
+    min_d, max_d = _split_bounds_from_constraints(instance, event)
+    max_d = min(max_d, _longest_placeable_duration(instance, max_d))
+    return min(min_d, max_d), max_d
+
+
+def _longest_placeable_duration(instance: Instance, upper: int) -> int:
+    """Longest duration <= `upper` with at least one valid start time.
+
+    An event longer than every day (ZA-LW-09: 45-period events in 11-period
+    days; ZA-WD-09: an 8-period event in 7-period days) has no valid start
+    in one piece. Placed anyway it ran past the last time -- HSEval then
+    rejects the whole file -- or across days, and the time-changing moves,
+    which only use valid starts, could never move it again."""
+    duration = upper
+    while duration > 1 and not valid_start_time_ids(instance, duration):
+        duration -= 1
+    return duration
+
+
+def _split_bounds_from_constraints(instance: Instance, event: Event) -> tuple[int, int]:
     for c in instance.constraints:
         if c.type != "SplitEventsConstraint":
             continue
