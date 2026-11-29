@@ -175,6 +175,59 @@ def _resources_in_applies_to(
     )
 
 
+@cache
+def _event_point_counts_cached(
+    instance_key: int, event_groups: tuple[str, ...], events: tuple[str, ...]
+) -> tuple[tuple[str, int], ...]:
+    instance = _INSTANCE_REGISTRY[instance_key]
+    counts: Counter[str] = Counter(events)
+    for group_ref in event_groups:
+        counts.update(
+            e.id for e in instance.events if group_ref in _event_group_refs(e)
+        )
+    return tuple(counts.items())
+
+
+def _event_point_counts(instance: Instance, applies_to: AppliesTo) -> dict[str, int]:
+    """Event id -> how many times AppliesTo selects it.
+
+    HSEval (KHE `Khe*ConstraintAppliesToCount`) makes one point of
+    application per listed event plus one per member of each listed event
+    group, without removing repeats: an event listed twice, or reachable
+    through two listed groups, is charged twice. `_events_in_applies_to` is
+    the de-duplicated set, right for membership tests but not for costs.
+    """
+    key = _register_instance(instance)
+    return dict(
+        _event_point_counts_cached(
+            key, tuple(applies_to.event_groups), tuple(applies_to.events)
+        )
+    )
+
+
+@cache
+def _resource_point_counts_cached(
+    instance_key: int, resource_groups: tuple[str, ...], resources: tuple[str, ...]
+) -> tuple[tuple[str, int], ...]:
+    instance = _INSTANCE_REGISTRY[instance_key]
+    counts: Counter[str] = Counter(resources)
+    for group_ref in resource_groups:
+        counts.update(r.id for r in instance.resources if group_ref in r.group_refs)
+    return tuple(counts.items())
+
+
+def _resource_point_counts(instance: Instance, applies_to: AppliesTo) -> dict[str, int]:
+    """Resource id -> how many times AppliesTo selects it (see
+    `_event_point_counts`). E.g. GR-PA-08's clash constraint lists the
+    groups AllSchoolClasses and B1, so every class of B1 is charged twice."""
+    key = _register_instance(instance)
+    return dict(
+        _resource_point_counts_cached(
+            key, tuple(applies_to.resource_groups), tuple(applies_to.resources)
+        )
+    )
+
+
 def _occupied_time_ids(
     instance: Instance, time_ref: str | None, duration: int
 ) -> set[str]:

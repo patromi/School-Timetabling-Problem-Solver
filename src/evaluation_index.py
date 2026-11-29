@@ -13,19 +13,21 @@ Instance, so it is built once per instance and never touched again during a
 solve. Nothing here evaluates a constraint; see `src.incremental`.
 """
 
-from collections.abc import Iterator
-from dataclasses import dataclass
+from collections import Counter
+from collections.abc import Iterator, Mapping
+from dataclasses import dataclass, field
 from functools import cache
 
 from src.evaluator_ref import (
     _event_group_members,
-    _events_in_applies_to,
+    _event_point_counts,
     _preferred_resource_ids,
     _preferred_time_ids,
     _referenced_ids,
     _register_instance,
-    _resources_in_applies_to,
+    _resource_point_counts,
     _time_ids_ordered,
+    _unavailable_time_ids,
 )
 from src.model import Constraint, Event, Instance
 
@@ -75,14 +77,20 @@ class ConstraintPoints:
     constraint: Constraint
     kind: str
     points: tuple[PointId, ...]
-    referenced_times: frozenset[str]
+    unavailable_times: frozenset[str]
     referenced_time_groups: frozenset[str]
     preferred_times: frozenset[str]
     preferred_resources: frozenset[str]
+    # How many times AppliesTo selects each point (HSEval charges a point
+    # once per selection, see evaluator_ref._resource_point_counts); `points`
+    # itself has no repeats, so each point keeps one cache entry.
+    multiplicity: Mapping[PointId, int] = field(
+        default_factory=dict, compare=False, hash=False
+    )
 
 
 def _event_points(instance: Instance, constraint: Constraint) -> tuple[PointId, ...]:
-    event_ids = _events_in_applies_to(instance, constraint.applies_to)
+    event_ids = _event_point_counts(instance, constraint.applies_to)
     role = constraint.params.get("Role")
     if constraint.type == "AssignResourceConstraint":
         # Spec: the points are the *unpreassigned* event resources with this
@@ -115,14 +123,18 @@ def _build_constraint_points(instance: Instance) -> tuple[ConstraintPoints, ...]
                 f"{constraint.type!r} (constraint id={constraint.id!r})"
             ) from None
 
+        multiplicity: dict[PointId, int] = {}
         if kind == EVENT:
             points: tuple[PointId, ...] = _event_points(instance, constraint)
+            multiplicity.update(_event_point_counts(instance, constraint.applies_to))
         elif kind == RESOURCE:
-            points = tuple(
-                sorted(_resources_in_applies_to(instance, constraint.applies_to))
-            )
+            counts = _resource_point_counts(instance, constraint.applies_to)
+            points = tuple(sorted(counts))
+            multiplicity.update(counts)
         elif kind == EVENT_GROUP:
-            points = tuple(constraint.applies_to.event_groups)
+            group_counts = Counter(constraint.applies_to.event_groups)
+            points = tuple(group_counts)
+            multiplicity.update(group_counts)
         else:
             points = tuple(range(len(constraint.applies_to.event_pairs)))
 
@@ -132,9 +144,9 @@ def _build_constraint_points(instance: Instance) -> tuple[ConstraintPoints, ...]
                 constraint=constraint,
                 kind=kind,
                 points=points,
-                referenced_times=frozenset(
-                    _referenced_ids(constraint.params.get("Times"))
-                ),
+                unavailable_times=frozenset(_unavailable_time_ids(instance, constraint))
+                if constraint.type == "AvoidUnavailableTimesConstraint"
+                else frozenset(),
                 referenced_time_groups=frozenset(
                     _referenced_ids(constraint.params.get("TimeGroups"))
                 ),
@@ -146,6 +158,7 @@ def _build_constraint_points(instance: Instance) -> tuple[ConstraintPoints, ...]
                 )
                 if constraint.type == "PreferResourcesConstraint"
                 else frozenset(),
+                multiplicity=multiplicity,
             )
         )
     return tuple(entries)
