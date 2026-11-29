@@ -100,7 +100,14 @@ uv run python scripts/report_external_benchmark.py \
     --baselines "$PROJ/benchmarks/xhstt2014_baselines.csv" \
     --out-dir "$REPORT_DIR"
 
+echo "Generuję wykresy porównawcze per instancja..."
+uv run python scripts/plot_external_per_instance.py \
+    --csv "$RESULTS_CSV" \
+    --baselines "$PROJ/benchmarks/xhstt2014_baselines.csv" \
+    --out-dir "$REPORT_DIR/per_instance"
+
 echo ""
 echo "=== Zakończono $(date) ==="
-echo "CSV    : $RESULTS_CSV"
-echo "Raport : $REPORT_DIR/summary.md"
+echo "CSV       : $RESULTS_CSV"
+echo "Raport    : $REPORT_DIR/summary.md"
+echo "Wykresy   : $REPORT_DIR/per_instance/"

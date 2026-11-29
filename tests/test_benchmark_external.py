@@ -18,6 +18,7 @@ if str(SCRIPTS_DIR) not in sys.path:
 
 import benchmark_external as be  # noqa: E402
 import fetch_xhstt_baselines as fxb  # noqa: E402
+import plot_external_per_instance as pep  # noqa: E402
 import report_external_benchmark as reb  # noqa: E402
 from src.validator import HSEvalResult, KHEValidator  # noqa: E402
 
@@ -196,11 +197,7 @@ def test_run_khe_and_goal_jobs_mocked(
     assert (soln_dir / "TEST-01_goal_seed03.xml").is_file()
 
 
-def test_report_external_benchmark_generation(tmp_path: Path) -> None:
-    live_csv = tmp_path / "live.csv"
-    base_csv = tmp_path / "baselines.csv"
-    out_dir = tmp_path / "report"
-
+def _write_sample_live_and_baselines(live_csv: Path, base_csv: Path) -> None:
     rows = [
         (
             "BR-SA-00",
@@ -253,6 +250,39 @@ def test_report_external_benchmark_generation(tmp_path: Path) -> None:
         ),
         ("BR-SA-00", "khe", "khe", "khe25", 0, 0, 12, True, 5.1, 0, True, -1, -1, ""),
         ("BR-SA-00", "khe", "khe", "khe25", 1, 0, 12, True, 5.1, 0, True, -1, -1, ""),
+        (
+            "ZA-WD-09",
+            "ours-ucb",
+            "ucb",
+            "sa",
+            0,
+            15,
+            50,
+            False,
+            5.0,
+            800,
+            True,
+            15,
+            50,
+            "",
+        ),
+        (
+            "ZA-WD-09",
+            "ours-random",
+            "random",
+            "sa",
+            0,
+            22,
+            60,
+            False,
+            5.0,
+            810,
+            True,
+            22,
+            60,
+            "",
+        ),
+        ("ZA-WD-09", "khe", "khe", "khe25", 0, 4, 0, False, 5.1, 0, True, -1, -1, ""),
     ]
     with live_csv.open("w", newline="", encoding="utf-8") as f:
         w = csv.writer(f)
@@ -280,9 +310,18 @@ def test_report_external_benchmark_generation(tmp_path: Path) -> None:
         [
             fxb.BaselineRow("BR-SA-00", "GOAL-UFOP-2016", 0, 5, True, "zip", "paper"),
             fxb.BaselineRow("BR-SA-00", "Twente-Best", 0, 5, True, "overview", "best"),
+            fxb.BaselineRow("ZA-WD-09", "GOAL-UFOP-2016", 0, 0, True, "zip", "paper"),
+            fxb.BaselineRow("ZA-WD-09", "Twente-Best", 0, 0, True, "overview", "best"),
         ],
         base_csv,
     )
+
+
+def test_report_external_benchmark_generation(tmp_path: Path) -> None:
+    live_csv = tmp_path / "live.csv"
+    base_csv = tmp_path / "baselines.csv"
+    out_dir = tmp_path / "report"
+    _write_sample_live_and_baselines(live_csv, base_csv)
 
     scores, times, totals = reb.load_live_csv(live_csv)
     baselines = reb.load_baselines_csv(base_csv)
@@ -308,3 +347,43 @@ def test_report_external_benchmark_generation(tmp_path: Path) -> None:
     assert (out_dir / "external_hard_comparison.pdf").is_file()
     assert (out_dir / "external_overview.png").is_file()
     assert (out_dir / "external_overview.pdf").is_file()
+
+
+def test_plot_external_per_instance_and_scorecard(tmp_path: Path) -> None:
+    live_csv = tmp_path / "live.csv"
+    base_csv = tmp_path / "baselines.csv"
+    out_dir = tmp_path / "per_instance"
+    _write_sample_live_and_baselines(live_csv, base_csv)
+
+    scores, times, totals = reb.load_live_csv(live_csv)
+    baselines = reb.load_baselines_csv(base_csv)
+    stats = reb.compute_group_stats(scores, times, totals)
+    solvers = reb.order_solvers(s for _, s in totals)
+    colors = reb.solver_colors(solvers)
+
+    br_files = pep.plot_instance_external(
+        "BR-SA-00",
+        solvers,
+        scores,
+        baselines,
+        colors,
+        out_dir / "BR-SA-00_external",
+        fmt="both",
+        dpi=120,
+    )
+    assert len(br_files) == 2
+    assert (out_dir / "BR-SA-00_external.png").is_file()
+    assert (out_dir / "BR-SA-00_external.pdf").is_file()
+
+    mat_files = pep.plot_scorecard_matrix(
+        ["BR-SA-00", "ZA-WD-09"],
+        solvers,
+        stats,
+        baselines,
+        out_dir / "per_instance_scorecard",
+        fmt="both",
+        dpi=120,
+    )
+    assert len(mat_files) == 2
+    assert (out_dir / "per_instance_scorecard.png").is_file()
+    assert (out_dir / "per_instance_scorecard.pdf").is_file()
