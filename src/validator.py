@@ -8,12 +8,12 @@ from __future__ import annotations
 
 import argparse
 import os
-import re
 import shutil
 import subprocess
 import sys
 import tempfile
-from dataclasses import dataclass
+import xml.etree.ElementTree as ET
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
 
@@ -32,6 +32,9 @@ class HSEvalResult:
     solution_group_id: str = ""
     raw_output: str = ""
     error_message: str | None = None
+    # Constraint Id -> cost HSEval charges it, summed over all its points
+    # (a point can be listed more than once; see `_parse_report`).
+    constraint_costs: dict[str, int] = field(default_factory=dict)
 
     @property
     def is_feasible(self) -> bool:
@@ -140,12 +143,12 @@ class KHEValidator:
         backend = self._determine_effective_backend()
         try:
             if backend == "local":
-                cmd = [str(self.hseval_path), "-tc", str(target_path)]
+                cmd = [str(self.hseval_path), *_REPORT_ARGS, str(target_path)]
                 res = subprocess.run(cmd, capture_output=True, text=True, check=False)
             elif backend == "wsl":
                 wsl_bin = _to_wsl_path(self.hseval_path)
                 wsl_xml = _to_wsl_path(target_path)
-                cmd = ["wsl", wsl_bin, "-tc", wsl_xml]
+                cmd = ["wsl", wsl_bin, *_REPORT_ARGS, wsl_xml]
                 res = subprocess.run(cmd, capture_output=True, text=True, check=False)
             elif backend == "docker":
                 # Mount directory of file into container
@@ -158,7 +161,7 @@ class KHEValidator:
                     "-v",
                     f"{folder}:/workspace",
                     self.docker_image,
-                    "-tc",
+                    *_REPORT_ARGS,
                     f"/workspace/{file_name}",
                 ]
                 res = subprocess.run(cmd, capture_output=True, text=True, check=False)
@@ -218,67 +221,60 @@ class KHEValidator:
         self, stdout: str, stderr: str, returncode: int
     ) -> HSEvalResult:
         combined = (stdout + "\n" + stderr).strip()
-
-        # Look for pattern: <instance_id> & {\bf <infeas>.<obj>} \\ or similar
-        # e.g.: \multicolumn{1}{l}{BR-SA-00} & {\bf 8.00135} \\
-        score_match = re.search(
-            r"(?:\\multicolumn\{1\}\{l\}\{)?([A-Za-z0-9_\-\.]+)\}?\s*&\s*(?:\{\\bf\s*)?([0-9]+)\.([0-9]{5})",
-            stdout,
-        )
-        if score_match:
-            instance_id = score_match.group(1)
-            infeasibility = int(score_match.group(2))
-            objective = int(score_match.group(3))
-
-            # Extract solution group name if available from header
-            group_match = re.search(
-                r"\\multicolumn\{1\}\{c\}\{\{\\bf\s*([^}]+)\}\}", stdout
-            )
-            sol_group = group_match.group(1) if group_match else ""
-
-            return HSEvalResult(
-                is_valid=True,
-                infeasibility=infeasibility,
-                objective=objective,
-                instance_id=instance_id,
-                solution_group_id=sol_group,
-                raw_output=combined,
-            )
-
-        # Check for actual invalid table cell: & Invalid or & {\bf Invalid}
-        if re.search(r"&\s*(?:\{\\bf\s*)?Invalid\b", stdout):
-            inst_match = re.search(
-                r"(?:\\multicolumn\{1\}\{l\}\{)?([A-Za-z0-9_\-\.]+)\}?\s*&\s*(?:\{\\bf\s*)?Invalid",
-                stdout,
-            )
-            inst_id = inst_match.group(1) if inst_match else ""
-            return HSEvalResult(
-                is_valid=False,
-                infeasibility=-1,
-                objective=-1,
-                instance_id=inst_id,
-                raw_output=combined,
-                error_message="HSEval reported solution is structurally Invalid.",
-            )
-
-        # Fallback: check if return code was non-zero or error occurred
-        if returncode != 0 or stderr:
-            return HSEvalResult(
-                is_valid=False,
-                infeasibility=-1,
-                objective=-1,
-                raw_output=combined,
-                error_message=stderr.strip()
-                or f"Process exited with code {returncode}",
-            )
-
+        report = _parse_report(stdout)
+        if report is not None:
+            return HSEvalResult(raw_output=combined, **report)
         return HSEvalResult(
             is_valid=False,
             infeasibility=-1,
             objective=-1,
             raw_output=combined,
-            error_message="Could not parse HSEval score output.",
+            error_message=stderr.strip()
+            or (f"Process exited with code {returncode}" if returncode else None)
+            or "Could not parse HSEval report output.",
         )
+
+
+# `hseval -c op:report` writes the archive back with a <Report> per solution:
+# exact InfeasibilityValue/ObjectiveValue and the cost of every constraint
+# at every point. The tabular `-tc` mode used before prints the objective in
+# a fixed 5-digit field, so any objective above 99999 came back as 99999
+# (NL-KP-03: 259421), and `-r` fails in HSEval 2.14 ("cannot write report
+# for writable placeholder soln").
+_REPORT_ARGS = ("-c", "op:report", "constraints:")
+
+
+def _parse_report(stdout: str) -> dict | None:  # type: ignore[type-arg]
+    """Fields of HSEvalResult for the first solution in HSEval's report, or
+    None when there is no report (HSEval found an error in the file -- it
+    then says why on stderr)."""
+    start = stdout.find("<HighSchoolTimetableArchive")  # skip CGI headers
+    if start < 0:
+        return None
+    try:
+        root = ET.fromstring(stdout[start:])
+    except ET.ParseError:
+        return None
+    for group in root.iterfind("SolutionGroups/SolutionGroup"):
+        for solution in group.iterfind("Solution"):
+            report = solution.find("Report")
+            if report is None:
+                continue
+            costs: dict[str, int] = {}
+            for section in ("Resources", "Events", "EventGroups"):
+                for point in report.iterfind(f"{section}/*"):
+                    for c in point.iterfind("Constraint"):
+                        ref = c.attrib["Reference"]
+                        costs[ref] = costs.get(ref, 0) + int(c.findtext("Cost", "0"))
+            return {
+                "is_valid": True,
+                "infeasibility": int(report.findtext("InfeasibilityValue", "0")),
+                "objective": int(report.findtext("ObjectiveValue", "0")),
+                "instance_id": solution.attrib.get("Reference", ""),
+                "solution_group_id": group.attrib.get("Id", ""),
+                "constraint_costs": costs,
+            }
+    return None
 
 
 def main() -> None:
