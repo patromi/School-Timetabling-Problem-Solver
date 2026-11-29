@@ -95,4 +95,8 @@ output/
 !data/logs_static_v2.tar.gz
 tools/khe/bin/
 tools/khe/khe-*/
+tools/itcgoal/src/
+tools/itcgoal/build/
+tools/itcgoal/bin/
+tools/baselines_cache/
 .tmp_val/

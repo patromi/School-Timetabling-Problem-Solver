@@ -1,0 +1,102 @@
+instance_id,solver,infeasibility,objective,feasible,source,notes
+AU-BG-98,GOAL-UFOP-2016,0,128,true,GOAL-UFOP_2016-12-08.zip,Published SA+ILS+IP reference solution (Fonseca et al. 2016)
+AU-BG-98,Sequence-basedHH,24,520,false,Sequence-basedHH.zip,Published selection hyper-heuristic (Kheiri & Keedwell 2015)
+AU-BG-98,Twente-Best,0,126,true,XHSTT-2014 overview.html,Best known solution reported on UTWENTE archive
+AU-BG-98,Twente-LB,0,0,true,XHSTT-2014 overview.html,Best known lower bound reported on UTWENTE archive
+AU-SA-96,GOAL-UFOP-2016,0,17,true,GOAL-UFOP_2016-12-08.zip,Published SA+ILS+IP reference solution (Fonseca et al. 2016)
+AU-SA-96,KHE14-ref,0,24,true,Sequence-basedHH.zip,Published KHE 2014 reference solution
+AU-SA-96,Sequence-basedHH,0,2,true,Sequence-basedHH.zip,Published selection hyper-heuristic (Kheiri & Keedwell 2015)
+AU-SA-96,Twente-Best,0,0,true,XHSTT-2014 overview.html,Best known solution reported on UTWENTE archive
+AU-SA-96,Twente-LB,0,0,true,XHSTT-2014 overview.html,Best known lower bound reported on UTWENTE archive
+AU-TE-99,GOAL-UFOP-2016,36,67,false,GOAL-UFOP_2016-12-08.zip,Published SA+ILS+IP reference solution (Fonseca et al. 2016)
+AU-TE-99,Sequence-basedHH,0,61,true,Sequence-basedHH.zip,Published selection hyper-heuristic (Kheiri & Keedwell 2015)
+AU-TE-99,Twente-Best,0,20,true,XHSTT-2014 overview.html,Best known solution reported on UTWENTE archive
+AU-TE-99,Twente-LB,0,20,true,XHSTT-2014 overview.html,Best known lower bound reported on UTWENTE archive
+BR-SA-00,GOAL-UFOP-2016,0,5,true,GOAL-UFOP_2016-12-08.zip,Published SA+ILS+IP reference solution (Fonseca et al. 2016)
+BR-SA-00,Sequence-basedHH,0,10,true,Sequence-basedHH.zip,Published selection hyper-heuristic (Kheiri & Keedwell 2015)
+BR-SA-00,Twente-Best,0,5,true,XHSTT-2014 overview.html,Best known solution reported on UTWENTE archive
+BR-SA-00,Twente-LB,0,5,true,XHSTT-2014 overview.html,Best known lower bound reported on UTWENTE archive
+BR-SM-00,GOAL-UFOP-2016,0,51,true,GOAL-UFOP_2016-12-08.zip,Published SA+ILS+IP reference solution (Fonseca et al. 2016)
+BR-SM-00,Sequence-basedHH,2,117,false,Sequence-basedHH.zip,Published selection hyper-heuristic (Kheiri & Keedwell 2015)
+BR-SM-00,Twente-Best,0,51,true,XHSTT-2014 overview.html,Best known solution reported on UTWENTE archive
+BR-SM-00,Twente-LB,0,51,true,XHSTT-2014 overview.html,Best known lower bound reported on UTWENTE archive
+BR-SN-00,GOAL-UFOP-2016,0,35,true,GOAL-UFOP_2016-12-08.zip,Published SA+ILS+IP reference solution (Fonseca et al. 2016)
+BR-SN-00,Sequence-basedHH,0,101,true,Sequence-basedHH.zip,Published selection hyper-heuristic (Kheiri & Keedwell 2015)
+BR-SN-00,Twente-Best,0,35,true,XHSTT-2014 overview.html,Best known solution reported on UTWENTE archive
+BR-SN-00,Twente-LB,0,35,true,XHSTT-2014 overview.html,Best known lower bound reported on UTWENTE archive
+DK-FG-12,GOAL-UFOP-2016,0,1263,true,GOAL-UFOP_2016-12-08.zip,Published SA+ILS+IP reference solution (Fonseca et al. 2016)
+DK-FG-12,Sequence-basedHH,0,1522,true,Sequence-basedHH.zip,Published selection hyper-heuristic (Kheiri & Keedwell 2015)
+DK-FG-12,Twente-Best,0,1020,true,XHSTT-2014 overview.html,Best known solution reported on UTWENTE archive
+DK-FG-12,Twente-LB,0,412,true,XHSTT-2014 overview.html,Best known lower bound reported on UTWENTE archive
+DK-HG-12,GOAL-UFOP-2016,12,2330,false,GOAL-UFOP_2016-12-08.zip,Published SA+ILS+IP reference solution (Fonseca et al. 2016)
+DK-HG-12,Sequence-basedHH,12,2628,false,Sequence-basedHH.zip,Published selection hyper-heuristic (Kheiri & Keedwell 2015)
+DK-HG-12,Twente-Best,12,2330,false,XHSTT-2014 overview.html,Best known solution reported on UTWENTE archive
+DK-HG-12,Twente-LB,7,0,false,XHSTT-2014 overview.html,Best known lower bound reported on UTWENTE archive
+DK-VG-09,GOAL-UFOP-2016,2,2323,false,GOAL-UFOP_2016-12-08.zip,Published SA+ILS+IP reference solution (Fonseca et al. 2016)
+DK-VG-09,Sequence-basedHH,2,2731,false,Sequence-basedHH.zip,Published selection hyper-heuristic (Kheiri & Keedwell 2015)
+DK-VG-09,Twente-Best,2,2323,false,XHSTT-2014 overview.html,Best known solution reported on UTWENTE archive
+DK-VG-09,Twente-LB,2,0,false,XHSTT-2014 overview.html,Best known lower bound reported on UTWENTE archive
+ES-SS-08,GOAL-UFOP-2016,0,351,true,GOAL-UFOP_2016-12-08.zip,Published SA+ILS+IP reference solution (Fonseca et al. 2016)
+ES-SS-08,Sequence-basedHH,0,517,true,Sequence-basedHH.zip,Published selection hyper-heuristic (Kheiri & Keedwell 2015)
+ES-SS-08,Twente-Best,0,335,true,XHSTT-2014 overview.html,Best known solution reported on UTWENTE archive
+ES-SS-08,Twente-LB,0,335,true,XHSTT-2014 overview.html,Best known lower bound reported on UTWENTE archive
+FI-MP-06,GOAL-UFOP-2016,0,77,true,GOAL-UFOP_2016-12-08.zip,Published SA+ILS+IP reference solution (Fonseca et al. 2016)
+FI-MP-06,Sequence-basedHH,0,89,true,Sequence-basedHH.zip,Published selection hyper-heuristic (Kheiri & Keedwell 2015)
+FI-MP-06,Twente-Best,0,77,true,XHSTT-2014 overview.html,Best known solution reported on UTWENTE archive
+FI-MP-06,Twente-LB,0,77,true,XHSTT-2014 overview.html,Best known lower bound reported on UTWENTE archive
+FI-PB-98,GOAL-UFOP-2016,0,0,true,GOAL-UFOP_2016-12-08.zip,Published SA+ILS+IP reference solution (Fonseca et al. 2016)
+FI-PB-98,Sequence-basedHH,0,8,true,Sequence-basedHH.zip,Published selection hyper-heuristic (Kheiri & Keedwell 2015)
+FI-PB-98,Twente-Best,0,0,true,XHSTT-2014 overview.html,Best known solution reported on UTWENTE archive
+FI-PB-98,Twente-LB,0,0,true,XHSTT-2014 overview.html,Best known lower bound reported on UTWENTE archive
+FI-WP-06,GOAL-UFOP-2016,0,0,true,GOAL-UFOP_2016-12-08.zip,Published SA+ILS+IP reference solution (Fonseca et al. 2016)
+FI-WP-06,Sequence-basedHH,0,7,true,Sequence-basedHH.zip,Published selection hyper-heuristic (Kheiri & Keedwell 2015)
+FI-WP-06,Twente-Best,0,0,true,XHSTT-2014 overview.html,Best known solution reported on UTWENTE archive
+FI-WP-06,Twente-LB,0,0,true,XHSTT-2014 overview.html,Best known lower bound reported on UTWENTE archive
+GR-H1-97,GOAL-UFOP-2016,0,0,true,GOAL-UFOP_2016-12-08.zip,Published SA+ILS+IP reference solution (Fonseca et al. 2016)
+GR-H1-97,Sequence-basedHH,0,0,true,Sequence-basedHH.zip,Published selection hyper-heuristic (Kheiri & Keedwell 2015)
+GR-H1-97,Twente-Best,0,0,true,XHSTT-2014 overview.html,Best known solution reported on UTWENTE archive
+GR-H1-97,Twente-LB,0,0,true,XHSTT-2014 overview.html,Best known lower bound reported on UTWENTE archive
+GR-P3-10,GOAL-UFOP-2016,0,0,true,GOAL-UFOP_2016-12-08.zip,Published SA+ILS+IP reference solution (Fonseca et al. 2016)
+GR-P3-10,Sequence-basedHH,0,0,true,Sequence-basedHH.zip,Published selection hyper-heuristic (Kheiri & Keedwell 2015)
+GR-P3-10,Twente-Best,0,0,true,XHSTT-2014 overview.html,Best known solution reported on UTWENTE archive
+GR-P3-10,Twente-LB,0,0,true,XHSTT-2014 overview.html,Best known lower bound reported on UTWENTE archive
+GR-PA-08,GOAL-UFOP-2016,0,3,true,GOAL-UFOP_2016-12-08.zip,Published SA+ILS+IP reference solution (Fonseca et al. 2016)
+GR-PA-08,Sequence-basedHH,0,4,true,Sequence-basedHH.zip,Published selection hyper-heuristic (Kheiri & Keedwell 2015)
+GR-PA-08,Twente-Best,0,3,true,XHSTT-2014 overview.html,Best known solution reported on UTWENTE archive
+GR-PA-08,Twente-LB,0,3,true,XHSTT-2014 overview.html,Best known lower bound reported on UTWENTE archive
+IT-I4-96,GOAL-UFOP-2016,0,28,true,GOAL-UFOP_2016-12-08.zip,Published SA+ILS+IP reference solution (Fonseca et al. 2016)
+IT-I4-96,Sequence-basedHH,0,38,true,Sequence-basedHH.zip,Published selection hyper-heuristic (Kheiri & Keedwell 2015)
+IT-I4-96,Twente-Best,0,27,true,XHSTT-2014 overview.html,Best known solution reported on UTWENTE archive
+IT-I4-96,Twente-LB,0,27,true,XHSTT-2014 overview.html,Best known lower bound reported on UTWENTE archive
+KS-PR-11,GOAL-UFOP-2016,0,0,true,GOAL-UFOP_2016-12-08.zip,Published SA+ILS+IP reference solution (Fonseca et al. 2016)
+KS-PR-11,Sequence-basedHH,0,3,true,Sequence-basedHH.zip,Published selection hyper-heuristic (Kheiri & Keedwell 2015)
+KS-PR-11,Twente-Best,0,0,true,XHSTT-2014 overview.html,Best known solution reported on UTWENTE archive
+KS-PR-11,Twente-LB,0,0,true,XHSTT-2014 overview.html,Best known lower bound reported on UTWENTE archive
+NL-KP-03,GOAL-UFOP-2016,0,199,true,GOAL-UFOP_2016-12-08.zip,Published SA+ILS+IP reference solution (Fonseca et al. 2016)
+NL-KP-03,Sequence-basedHH,0,466,true,Sequence-basedHH.zip,Published selection hyper-heuristic (Kheiri & Keedwell 2015)
+NL-KP-03,Twente-Best,0,102,true,XHSTT-2014 overview.html,Best known solution reported on UTWENTE archive
+NL-KP-03,Twente-LB,0,0,true,XHSTT-2014 overview.html,Best known lower bound reported on UTWENTE archive
+NL-KP-05,GOAL-UFOP-2016,0,425,true,GOAL-UFOP_2016-12-08.zip,Published SA+ILS+IP reference solution (Fonseca et al. 2016)
+NL-KP-05,Sequence-basedHH,0,811,true,Sequence-basedHH.zip,Published selection hyper-heuristic (Kheiri & Keedwell 2015)
+NL-KP-05,Twente-Best,0,399,true,XHSTT-2014 overview.html,Best known solution reported on UTWENTE archive
+NL-KP-05,Twente-LB,0,89,true,XHSTT-2014 overview.html,Best known lower bound reported on UTWENTE archive
+NL-KP-09,GOAL-UFOP-2016,0,1620,true,GOAL-UFOP_2016-12-08.zip,Published SA+ILS+IP reference solution (Fonseca et al. 2016)
+NL-KP-09,Sequence-basedHH,2,7495,false,Sequence-basedHH.zip,Published selection hyper-heuristic (Kheiri & Keedwell 2015)
+NL-KP-09,Twente-Best,0,665,true,XHSTT-2014 overview.html,Best known solution reported on UTWENTE archive
+NL-KP-09,Twente-LB,0,180,true,XHSTT-2014 overview.html,Best known lower bound reported on UTWENTE archive
+UK-SP-06,GOAL-UFOP-2016,5,4014,false,GOAL-UFOP_2016-12-08.zip,Published SA+ILS+IP reference solution (Fonseca et al. 2016)
+UK-SP-06,Sequence-basedHH,19,1294,false,Sequence-basedHH.zip,Published selection hyper-heuristic (Kheiri & Keedwell 2015)
+UK-SP-06,Twente-Best,2,802,false,XHSTT-2014 overview.html,Best known solution reported on UTWENTE archive
+UK-SP-06,Twente-LB,0,0,true,XHSTT-2014 overview.html,Best known lower bound reported on UTWENTE archive
+US-WS-09,GOAL-UFOP-2016,0,103,true,GOAL-UFOP_2016-12-08.zip,Published SA+ILS+IP reference solution (Fonseca et al. 2016)
+US-WS-09,Sequence-basedHH,0,512,true,Sequence-basedHH.zip,Published selection hyper-heuristic (Kheiri & Keedwell 2015)
+US-WS-09,Twente-Best,0,101,true,XHSTT-2014 overview.html,Best known solution reported on UTWENTE archive
+US-WS-09,Twente-LB,0,101,true,XHSTT-2014 overview.html,Best known lower bound reported on UTWENTE archive
+ZA-LW-09,GOAL-UFOP-2016,0,0,true,GOAL-UFOP_2016-12-08.zip,Published SA+ILS+IP reference solution (Fonseca et al. 2016)
+ZA-LW-09,Sequence-basedHH,0,52,true,Sequence-basedHH.zip,Published selection hyper-heuristic (Kheiri & Keedwell 2015)
+ZA-LW-09,Twente-Best,0,0,true,XHSTT-2014 overview.html,Best known solution reported on UTWENTE archive
+ZA-LW-09,Twente-LB,0,0,true,XHSTT-2014 overview.html,Best known lower bound reported on UTWENTE archive
+ZA-WD-09,GOAL-UFOP-2016,0,0,true,GOAL-UFOP_2016-12-08.zip,Published SA+ILS+IP reference solution (Fonseca et al. 2016)
+ZA-WD-09,Sequence-basedHH,9,0,false,Sequence-basedHH.zip,Published selection hyper-heuristic (Kheiri & Keedwell 2015)
+ZA-WD-09,Twente-Best,0,0,true,XHSTT-2014 overview.html,Best known solution reported on UTWENTE archive
+ZA-WD-09,Twente-LB,0,0,true,XHSTT-2014 overview.html,Best known lower bound reported on UTWENTE archive
