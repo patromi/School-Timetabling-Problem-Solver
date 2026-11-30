@@ -1,8 +1,18 @@
-import itertools
 import random
-from dataclasses import replace
+from collections import deque
+from dataclasses import dataclass, replace
+from functools import cache
 
-from src.evaluator_ref import valid_start_time_ids
+from src.evaluator_ref import (
+    _INSTANCE_REGISTRY,
+    _event_group_members,
+    _events_in_applies_to,
+    _preferred_time_ids,
+    _referenced_ids,
+    _register_instance,
+    _resources_in_applies_to,
+    valid_start_time_ids,
+)
 from src.model import (
     Event,
     Instance,
@@ -11,11 +21,13 @@ from src.model import (
     SolutionEventResource,
 )
 
+
 # Imported lazily inside split_resize_move to avoid a circular import at
 # module load time (construct imports evaluator_ref; moves imports construct).
 # The functions are stable and pure, so the lazy import is safe.
-def _get_split_helpers() -> tuple:  # type: ignore[return]
-    from src.construct import _split_duration_bounds, _split_durations  # noqa: PLC0415
+def _get_split_helpers() -> tuple:  # type: ignore[type-arg]
+    from src.construct import _split_duration_bounds, _split_durations
+
     return _split_duration_bounds, _split_durations
 
 # time_swap_move retries up to _MAX_SWAP_ATTEMPTS random pairs looking for one where
@@ -150,6 +162,11 @@ def resource_reassign_move(
     return replace(solution, events=new_events)
 
 
+_MAX_KEMPE_SEEDS = 6
+_MAX_KEMPE_ATTEMPTS = 24
+_DEFECT_KEMPE_PROBABILITY = 0.75
+
+
 def _kempe_resource_ids(event_def: Event, se: SolutionEvent) -> frozenset[str]:
     # Union of resources fixed on the Event definition and resources chosen
     # in the Solution -- either kind makes two events clash if they ever
@@ -159,83 +176,532 @@ def _kempe_resource_ids(event_def: Event, se: SolutionEvent) -> frozenset[str]:
     return frozenset(ids)
 
 
-def _kempe_candidate_nodes(
-    instance: Instance, solution: Solution, t1: str, t2: str
-) -> dict[int, frozenset[str]]:
-    events_by_id = {e.id: e for e in instance.events}
-    resource_ids: dict[int, frozenset[str]] = {}
+@dataclass(frozen=True)
+class _KempeInstanceData:
+    time_ids: tuple[str, ...]
+    time_positions: dict[str, int]
+    events_by_id: dict[str, Event]
+    valid_starts: dict[int, frozenset[str]]
+    preferred_starts: dict[tuple[str, int], frozenset[str]]
+    unavailable_by_slot: tuple[frozenset[str], ...]
+    watched_resources: frozenset[str]
+    linked_events: dict[str, frozenset[str]]
+
+
+def _build_preferred_starts(
+    instance: Instance, valid_starts: dict[int, frozenset[str]]
+) -> dict[tuple[str, int], frozenset[str]]:
+    allowed: dict[tuple[str, int], set[str]] = {}
+    for c in instance.constraints:
+        if c.type != "PreferTimesConstraint" or not c.required:
+            continue
+        pref = _preferred_time_ids(instance, c)
+        dur_param = c.params.get("Duration")
+        dur_filter = int(dur_param) if dur_param is not None else None
+        for ev_id in _events_in_applies_to(instance, c.applies_to):
+            for dur, v_starts in valid_starts.items():
+                if dur_filter is not None and dur != dur_filter:
+                    continue
+                key = (ev_id, dur)
+                cur = allowed.get(key)
+                allowed[key] = (set(v_starts) if cur is None else cur) & pref
+    return {k: frozenset(v) for k, v in allowed.items() if v}
+
+
+def _build_unavailable_by_slot(
+    instance: Instance, time_positions: dict[str, int], n_times: int
+) -> tuple[frozenset[str], ...]:
+    by_slot: list[set[str]] = [set() for _ in range(n_times)]
+    for c in instance.constraints:
+        if c.type != "AvoidUnavailableTimesConstraint" or not c.required:
+            continue
+        res_ids = _resources_in_applies_to(instance, c.applies_to)
+        tids = _referenced_ids(c.params.get("Times"))
+        group_ids = _referenced_ids(c.params.get("TimeGroups"))
+        if group_ids:
+            tids.update(t.id for t in instance.times if group_ids & set(t.group_refs))
+        for tid in tids:
+            pos = time_positions.get(tid)
+            if pos is not None:
+                by_slot[pos] |= res_ids
+    return tuple(frozenset(s) for s in by_slot)
+
+
+def _build_linked_events(instance: Instance) -> dict[str, frozenset[str]]:
+    linked: dict[str, set[str]] = {}
+    for c in instance.constraints:
+        if c.type != "LinkEventsConstraint" or not c.required:
+            continue
+        for group_ref in c.applies_to.event_groups:
+            members = _event_group_members(instance, group_ref)
+            for ev_id in members:
+                linked.setdefault(ev_id, set()).update(members - {ev_id})
+    return {k: frozenset(v) for k, v in linked.items() if v}
+
+
+@cache
+def _kempe_instance_data(instance_key: int) -> _KempeInstanceData:
+    instance = _INSTANCE_REGISTRY[instance_key]
+    time_ids = tuple(t.id for t in instance.times)
+    time_positions = {tid: k for k, tid in enumerate(time_ids)}
+    n_times = len(time_ids)
+    durations = {d for e in instance.events for d in range(1, e.duration + 1)} | {1}
+    valid_starts = {
+        d: frozenset(valid_start_time_ids(instance, d))
+        for d in durations
+        if d <= n_times
+    }
+    watched: set[str] = set()
+    for c in instance.constraints:
+        if c.type == "AvoidClashesConstraint" and c.required:
+            watched |= _resources_in_applies_to(instance, c.applies_to)
+    if not watched:
+        watched = {r.id for r in instance.resources}
+
+    return _KempeInstanceData(
+        time_ids=time_ids,
+        time_positions=time_positions,
+        events_by_id={e.id: e for e in instance.events},
+        valid_starts=valid_starts,
+        preferred_starts=_build_preferred_starts(instance, valid_starts),
+        unavailable_by_slot=_build_unavailable_by_slot(
+            instance, time_positions, n_times
+        ),
+        watched_resources=frozenset(watched),
+        linked_events=_build_linked_events(instance),
+    )
+
+
+@dataclass
+class _KempeBoard:
+    static: _KempeInstanceData
+    solution: Solution
+    movable: list[int]
+    start_pos: dict[int, int]
+    dur: dict[int, int]
+    res: dict[int, frozenset[str]]
+    movable_at_slot: list[list[int]]
+    fixed_res_at_slot: list[set[str]]
+    clash_partners: dict[int, set[int]]
+    violating_seeds: list[int]
+
+    def can_place(self, idx: int, new_pos: int, *, respect_preferred: bool) -> bool:
+        n_times = len(self.static.time_ids)
+        if not (0 <= new_pos < n_times):
+            return False
+        new_tid = self.static.time_ids[new_pos]
+        d = self.dur[idx]
+        if new_tid not in self.static.valid_starts.get(d, frozenset()):
+            return False
+        if respect_preferred:
+            pref = self.static.preferred_starts.get(
+                (self.solution.events[idx].event_ref, d)
+            )
+            if pref is not None and new_tid not in pref:
+                return False
+        return True
+
+    def _expand_linked(
+        self,
+        side: int,
+        u: int,
+        pos1: int,
+        pos2: int,
+        same_set: set[int],
+        queue: deque[tuple[int, int]],
+        *,
+        respect_preferred: bool,
+    ) -> bool:
+        linked = self.static.linked_events.get(self.solution.events[u].event_ref)
+        if not linked:
+            return False
+        blocked = False
+        origin = pos1 if side == 1 else pos2
+        dest = pos2 if side == 1 else pos1
+        for partner in self.movable_at_slot[self.start_pos[u]]:
+            if partner in same_set:
+                continue
+            if self.solution.events[partner].event_ref not in linked:
+                continue
+            if self.start_pos[partner] != self.start_pos[u]:
+                continue
+            if self.dur[partner] != self.dur[u]:
+                continue
+            new_pos = dest + (self.start_pos[partner] - origin)
+            if self.can_place(partner, new_pos, respect_preferred=respect_preferred):
+                same_set.add(partner)
+                queue.append((side, partner))
+            else:
+                blocked = True
+        return blocked
+
+    def _expand_opposite(
+        self,
+        next_side: int,
+        u: int,
+        origin_pos: int,
+        target_pos: int,
+        width: int,
+        opp_set: set[int],
+        queue: deque[tuple[int, int]],
+        *,
+        respect_preferred: bool,
+    ) -> bool:
+        u_res = self.res[u]
+        if not u_res:
+            return False
+        blocked = False
+        rel = self.start_pos[u] - origin_pos
+        n_times = len(self.static.time_ids)
+        t_start = target_pos + rel
+        t_end = min(n_times, t_start + self.dur[u])
+        for p in range(t_start, t_end):
+            if u_res & self.fixed_res_at_slot[p]:
+                blocked = True
+            for v in self.movable_at_slot[p]:
+                if v in opp_set or not (u_res & self.res[v]):
+                    continue
+                v_start = self.start_pos[v]
+                v_end = v_start + self.dur[v]
+                if v_start >= target_pos and v_end <= target_pos + width:
+                    v_new = origin_pos + (v_start - target_pos)
+                    if self.can_place(v, v_new, respect_preferred=respect_preferred):
+                        opp_set.add(v)
+                        queue.append((next_side, v))
+                    else:
+                        blocked = True
+                else:
+                    blocked = True
+        return blocked
+
+    def trace_chain(
+        self,
+        seed_i: int,
+        pos1: int,
+        pos2: int,
+        width: int,
+        *,
+        respect_preferred: bool,
+    ) -> tuple[set[int], set[int], bool] | None:
+        n_times = len(self.static.time_ids)
+        if pos1 + width > n_times or pos2 + width > n_times:
+            return None
+        if not (pos1 + width <= pos2 or pos2 + width <= pos1):
+            return None
+        seed_new = pos2 + (self.start_pos[seed_i] - pos1)
+        if not self.can_place(seed_i, seed_new, respect_preferred=respect_preferred):
+            return None
+
+        side1: set[int] = {seed_i}
+        side2: set[int] = set()
+        queue: deque[tuple[int, int]] = deque([(1, seed_i)])
+        blocked = False
+
+        while queue:
+            side, u = queue.popleft()
+            same_set = side1 if side == 1 else side2
+            if self._expand_linked(
+                side,
+                u,
+                pos1,
+                pos2,
+                same_set,
+                queue,
+                respect_preferred=respect_preferred,
+            ):
+                blocked = True
+            if side == 1:
+                if self._expand_opposite(
+                    2,
+                    u,
+                    pos1,
+                    pos2,
+                    width,
+                    side2,
+                    queue,
+                    respect_preferred=respect_preferred,
+                ):
+                    blocked = True
+            elif self._expand_opposite(
+                1,
+                u,
+                pos2,
+                pos1,
+                width,
+                side1,
+                queue,
+                respect_preferred=respect_preferred,
+            ):
+                blocked = True
+
+        return side1, side2, blocked
+
+    def apply_chain(
+        self, side1: set[int], side2: set[int], pos1: int, pos2: int
+    ) -> Solution:
+        new_events = list(self.solution.events)
+        tids = self.static.time_ids
+        for u in side1:
+            se = new_events[u]
+            new_pos = pos2 + (self.start_pos[u] - pos1)
+            new_events[u] = replace(se, time_ref=tids[new_pos])
+        for v in side2:
+            se = new_events[v]
+            new_pos = pos1 + (self.start_pos[v] - pos2)
+            new_events[v] = replace(se, time_ref=tids[new_pos])
+        return replace(self.solution, events=new_events)
+
+
+def _record_fixed_events(
+    instance: Instance,
+    solution: Solution,
+    static: _KempeInstanceData,
+    fixed_res_at_slot: list[set[str]],
+) -> None:
+    extra_res: dict[str, set[str]] = {}
+    for se in solution.events:
+        if se.time_ref is None and se.resources:
+            extra_res.setdefault(se.event_ref, set()).update(
+                sr.resource_ref for sr in se.resources
+            )
+    n_times = len(static.time_ids)
+    for ev in instance.events:
+        if ev.time_ref is None:
+            continue
+        start = static.time_positions[ev.time_ref]
+        end = min(n_times, start + ev.duration)
+        r_ids = {er.resource_ref for er in ev.resources if er.resource_ref is not None}
+        r_ids |= extra_res.get(ev.id, set())
+        for p in range(start, end):
+            fixed_res_at_slot[p] |= r_ids
+
+
+def _detect_kempe_violations(
+    static: _KempeInstanceData,
+    solution: Solution,
+    movable: list[int],
+    start_pos: dict[int, int],
+    dur: dict[int, int],
+    res: dict[int, frozenset[str]],
+    movable_at_slot: list[list[int]],
+    fixed_res_at_slot: list[set[str]],
+) -> tuple[dict[int, set[int]], list[int]]:
+    n_times = len(static.time_ids)
+    partners: dict[int, set[int]] = {i: set() for i in movable}
+    violating: list[int] = []
+    for i in movable:
+        se = solution.events[i]
+        d = dur[i]
+        end = min(n_times, start_pos[i] + d)
+        watched_i = res[i] & static.watched_resources
+        has_fixed_or_pref_defect = False
+        pref = static.preferred_starts.get((se.event_ref, d))
+        if pref is not None and se.time_ref not in pref:
+            has_fixed_or_pref_defect = True
+        for p in range(start_pos[i], end):
+            if res[i] & fixed_res_at_slot[p]:
+                has_fixed_or_pref_defect = True
+            if watched_i:
+                for j in movable_at_slot[p]:
+                    if j != i and (watched_i & res[j]):
+                        partners[i].add(j)
+        if has_fixed_or_pref_defect or partners[i]:
+            violating.append(i)
+    return partners, violating
+
+
+def _build_kempe_board(instance: Instance, solution: Solution) -> _KempeBoard:
+    static = _kempe_instance_data(_register_instance(instance))
+    n_times = len(static.time_ids)
+    fixed_res_at_slot = [set(s) for s in static.unavailable_by_slot]
+    _record_fixed_events(instance, solution, static, fixed_res_at_slot)
+
+    movable: list[int] = []
+    start_pos: dict[int, int] = {}
+    dur: dict[int, int] = {}
+    res: dict[int, frozenset[str]] = {}
+    movable_at_slot: list[list[int]] = [[] for _ in range(n_times)]
+
     for i, se in enumerate(solution.events):
-        if se.time_ref not in (t1, t2) or se.duration is None:
+        if se.time_ref is None or se.duration is None or se.duration <= 0:
             continue
-        valid = valid_start_time_ids(instance, se.duration)
-        if t1 not in valid or t2 not in valid:
+        movable.append(i)
+        s = static.time_positions[se.time_ref]
+        start_pos[i] = s
+        dur[i] = se.duration
+        res[i] = _kempe_resource_ids(static.events_by_id[se.event_ref], se)
+        for p in range(s, min(n_times, s + se.duration)):
+            movable_at_slot[p].append(i)
+
+    partners, violating = _detect_kempe_violations(
+        static,
+        solution,
+        movable,
+        start_pos,
+        dur,
+        res,
+        movable_at_slot,
+        fixed_res_at_slot,
+    )
+    return _KempeBoard(
+        static=static,
+        solution=solution,
+        movable=movable,
+        start_pos=start_pos,
+        dur=dur,
+        res=res,
+        movable_at_slot=movable_at_slot,
+        fixed_res_at_slot=fixed_res_at_slot,
+        clash_partners=partners,
+        violating_seeds=violating,
+    )
+
+
+def _trace_with_width_fallback(
+    board: _KempeBoard,
+    seed_i: int,
+    pos1: int,
+    pos2: int,
+    *,
+    respect_preferred: bool,
+) -> tuple[set[int], set[int], bool] | None:
+    d0 = board.dur[seed_i]
+    traced = board.trace_chain(
+        seed_i, pos1, pos2, d0, respect_preferred=respect_preferred
+    )
+    if traced is not None and traced[2] and d0 == 1:
+        wider = board.trace_chain(
+            seed_i, pos1, pos2, 2, respect_preferred=respect_preferred
+        )
+        if wider is not None and not wider[2]:
+            return wider
+    return traced
+
+
+def _candidate_targets(board: _KempeBoard, seed_i: int) -> list[int]:
+    d = board.dur[seed_i]
+    pos1 = board.start_pos[seed_i]
+    valid_tids = board.static.valid_starts.get(d, frozenset())
+    positions = board.static.time_positions
+    return [
+        positions[tid]
+        for tid in board.static.time_ids
+        if tid in valid_tids
+        and (positions[tid] + d <= pos1 or pos1 + d <= positions[tid])
+    ]
+
+
+def _pick_defect_kempe_chain(
+    board: _KempeBoard, rng: random.Random
+) -> Solution | None:
+    seeds = list(board.violating_seeds)
+    rng.shuffle(seeds)
+    neutral: tuple[set[int], set[int], int, int] | None = None
+
+    for seed_i in seeds[:_MAX_KEMPE_SEEDS]:
+        pos1 = board.start_pos[seed_i]
+        targets = _candidate_targets(board, seed_i)
+        rng.shuffle(targets)
+        partners = board.clash_partners[seed_i]
+        for pos2 in targets:
+            traced = _trace_with_width_fallback(
+                board, seed_i, pos1, pos2, respect_preferred=True
+            )
+            if traced is None:
+                continue
+            side1, side2, blocked = traced
+            if blocked or len(side1) + len(side2) < 2:
+                continue
+            if not partners or not (partners <= side1):
+                return board.apply_chain(side1, side2, pos1, pos2)
+            if neutral is None:
+                neutral = (side1, side2, pos1, pos2)
+
+    if neutral is not None:
+        return board.apply_chain(*neutral)
+    return None
+
+
+def _scan_any_kempe_chain(
+    board: _KempeBoard, candidates: list[int], rng: random.Random
+) -> Solution:
+    shuffled = list(candidates)
+    rng.shuffle(shuffled)
+    for seed_i in shuffled[:_MAX_KEMPE_ATTEMPTS]:
+        pos1 = board.start_pos[seed_i]
+        for pos2 in _candidate_targets(board, seed_i):
+            raw = board.trace_chain(
+                seed_i, pos1, pos2, board.dur[seed_i], respect_preferred=False
+            )
+            if raw is not None and len(raw[0]) + len(raw[1]) >= 2:
+                return board.apply_chain(raw[0], raw[1], pos1, pos2)
+    raise ValueError("no two events at the chosen times share a resource to chain")
+
+
+def _pick_general_kempe_chain(board: _KempeBoard, rng: random.Random) -> Solution:
+    candidates = [i for i in board.movable if board.res[i]]
+    if len(candidates) < 2:
+        raise ValueError("fewer than 2 events at the chosen times are eligible to swap")
+
+    fallback: tuple[set[int], set[int], int, int] | None = None
+    for _ in range(_MAX_KEMPE_ATTEMPTS):
+        seed_i = rng.choice(candidates)
+        pos1 = board.start_pos[seed_i]
+        targets = _candidate_targets(board, seed_i)
+        if not targets:
             continue
-        resource_ids[i] = _kempe_resource_ids(events_by_id[se.event_ref], se)
-    return resource_ids
+        pos2 = rng.choice(targets)
+        traced = _trace_with_width_fallback(
+            board, seed_i, pos1, pos2, respect_preferred=True
+        )
+        if (
+            traced is not None
+            and not traced[2]
+            and len(traced[0]) + len(traced[1]) >= 2
+        ):
+            return board.apply_chain(traced[0], traced[1], pos1, pos2)
+        if fallback is None:
+            raw = board.trace_chain(
+                seed_i, pos1, pos2, board.dur[seed_i], respect_preferred=False
+            )
+            if raw is not None and len(raw[0]) + len(raw[1]) >= 2:
+                fallback = (raw[0], raw[1], pos1, pos2)
 
-
-def _kempe_component(
-    resource_ids: dict[int, frozenset[str]], rng: random.Random
-) -> set[int]:
-    # Conflict graph: nodes share an edge iff they share a resource. Returns the
-    # connected component (BFS) of a random node -- the events that flip t1<->t2 together.
-    adjacency: dict[int, list[int]] = {i: [] for i in resource_ids}
-    for a, b in itertools.combinations(resource_ids, 2):
-        if resource_ids[a] & resource_ids[b]:
-            adjacency[a].append(b)
-            adjacency[b].append(a)
-
-    connected = [i for i in resource_ids if adjacency[i]]
-    if not connected:
-        raise ValueError("no two events at the chosen times share a resource to chain")
-
-    component: set[int] = set()
-    stack = [rng.choice(connected)]
-    while stack:
-        node = stack.pop()
-        if node in component:
-            continue
-        component.add(node)
-        stack.extend(n for n in adjacency[node] if n not in component)
-    return component
+    if fallback is not None:
+        return board.apply_chain(*fallback)
+    return _scan_any_kempe_chain(board, candidates, rng)
 
 
 def kempe_chain_move(
     instance: Instance, solution: Solution, rng: random.Random
 ) -> Solution:
-    """Kempe chain interchange, borrowed from graph-colouring and exam/course
-    timetabling literature (e.g. Burke, Elliman & Weare 1994): picks two
-    times t1/t2, builds the conflict graph over solution events currently
-    placed at either one -- an edge connects two events that share an
-    assigned resource (fixed on the Event definition or chosen in the
-    Solution), since placing both at the same time would clash -- then
-    flips every event in ONE connected component from t1<->t2 in a single
-    move. Unlike time_swap_move (always exactly 2 events), this can move an
-    entire linked chain at once, useful for reaching states a sequence of
-    single-event moves can't reach without passing through a worse
-    intermediate step. Returns a new Solution; the input is untouched.
+    """Bipartite window Kempe chain interchange (Burke et al. 1994; Kingston KHE).
 
-    Only considers events whose duration fits (non-overflowing, same-day)
-    at BOTH t1 and t2 -- same guard as time_swap_move -- so every flip in
-    the chosen component is guaranteed structurally valid.
+    Builds the bipartite conflict chain between two disjoint time windows
+    W1 = [pos1, pos1 + d) and W2 = [pos2, pos2 + d): edges only connect
+    conflicting events on opposite sides (W1 <-> W2) across their full
+    multi-period spans, so two events clashing inside W1 are never merged into
+    the same side by a direct intra-slot edge. Events coupled at the same
+    slot by a Required LinkEventsConstraint move together on the same side.
 
-    Raises ValueError if the instance has fewer than 2 times, fewer than 2
-    solution events are both eligible at the two chosen times, or none of
-    those events share a resource with another (nothing to chain)."""
+    When hard resource clashes, unavailable-time violations, or PreferTimes
+    violations exist, seeds the chain on a violating event (with probability
+    0.75) and prefers an unblocked target window that strictly separates the
+    clashing pair without violating fixed events or unavailable slots.
+    Otherwise samples an unblocked bipartite chain to reorganise the schedule
+    while preserving feasibility."""
     if len(instance.times) < 2:
         raise ValueError("instance has fewer than 2 times to build a Kempe chain")
-    t1, t2 = rng.sample([t.id for t in instance.times], 2)
-
-    resource_ids = _kempe_candidate_nodes(instance, solution, t1, t2)
-    if len(resource_ids) < 2:
+    board = _build_kempe_board(instance, solution)
+    if len(board.movable) < 2:
         raise ValueError("fewer than 2 events at the chosen times are eligible to swap")
-    component = _kempe_component(resource_ids, rng)
 
-    new_events = list(solution.events)
-    for i in component:
-        se = new_events[i]
-        new_events[i] = replace(se, time_ref=t2 if se.time_ref == t1 else t1)
-    return replace(solution, events=new_events)
+    if board.violating_seeds and rng.random() < _DEFECT_KEMPE_PROBABILITY:
+        repaired = _pick_defect_kempe_chain(board, rng)
+        if repaired is not None:
+            return repaired
+
+    return _pick_general_kempe_chain(board, rng)
 
 
 _LARGE_PERTURBATION_FRACTION = 0.3
@@ -333,7 +799,9 @@ def split_resize_move(
     for dur in new_durations:
         cands = valid_start_time_ids(instance, dur)
         time_ref = rng.choice(cands) if cands else rng.choice(instance.times).id
-        new_pieces.append(SolutionEvent(event_ref=event_ref, time_ref=time_ref, duration=dur))
+        new_pieces.append(
+            SolutionEvent(event_ref=event_ref, time_ref=time_ref, duration=dur)
+        )
 
     kept = [se for se in solution.events if se.event_ref != event_ref]
     return replace(solution, events=kept + new_pieces)

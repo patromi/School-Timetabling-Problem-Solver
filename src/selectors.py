@@ -19,6 +19,8 @@ _ALL_STATES_2: tuple[SolverState, ...] = ((0, 0), (1, 0))
 _POOL_LIMIT = 20
 _MIN_PULLS_BEFORE_REMOVAL = 100
 _OPTIMISTIC_Q = 0.5
+_MIN_DISC_N = 0.05
+_PRIOR_WEIGHT = 5.0
 
 
 class HeuristicSelector(Protocol):
@@ -321,3 +323,170 @@ class UCBSelector:
             return None
 
         return min(removable, key=self.mean_q)
+
+
+class DiscountedUCBSelector(UCBSelector):
+    """Non-stationary Discounted UCB selector (Garivier & Moulines 2011).
+
+    Applies exponential discounting factor `gamma` in (0, 1) to BOTH cumulative
+    rewards R_gamma and pull counts n_gamma across all arms in the visited
+    state on every step:
+
+        UCB(h) = R_gamma(h) / n_gamma(h)
+               + c * sqrt(ln(1 + sum_j n_gamma(j)) / n_gamma(h))
+
+    Unlike stationary n in classic UCB1, an unpulled heuristic's effective
+    sample size n_gamma decays over time, automatically restoring its
+    exploration bonus when the search transitions from early clash removal to
+    deep plateau traversal or late soft polishing. Raw pull counts are still
+    tracked in `_stats` so `min_pulls_before_removal` reflects actual calls.
+    """
+
+    def __init__(
+        self,
+        c: float = 0.025,
+        gamma: float = 0.997,
+        pool_limit: int = _POOL_LIMIT,
+        min_pulls_before_removal: int = _MIN_PULLS_BEFORE_REMOVAL,
+        initial_q: float = _OPTIMISTIC_Q,
+        collapse_stagnation: bool = False,
+        initial_q_map: dict[str, float] | None = None,
+    ) -> None:
+        if not (0.0 < gamma < 1.0):
+            raise ValueError(f"gamma must be in (0, 1), got {gamma}")
+        super().__init__(
+            c=c,
+            alpha=round(1.0 - gamma, 8),
+            pool_limit=pool_limit,
+            min_pulls_before_removal=min_pulls_before_removal,
+            initial_q=initial_q,
+            collapse_stagnation=collapse_stagnation,
+            initial_q_map=initial_q_map,
+        )
+        self.gamma = gamma
+        self._disc_r: dict[tuple[SolverState, str], float] = {}
+        self._disc_n: dict[tuple[SolverState, str], float] = {}
+
+    def _seed_discounted_slot(
+        self, key: tuple[SolverState, str], h_id: str, explicit_q: float | None = None
+    ) -> None:
+        if key in self._disc_n:
+            return
+        q0 = (
+            explicit_q
+            if explicit_q is not None
+            else self.initial_q_map.get(h_id, self.initial_q)
+        )
+        self._disc_r[key] = q0 * _PRIOR_WEIGHT
+        self._disc_n[key] = _PRIOR_WEIGHT
+
+    def _init_heuristic(self, h_id: str) -> None:
+        super()._init_heuristic(h_id)
+        for s in self._all_states:
+            self._seed_discounted_slot((s, h_id), h_id)
+
+    def add_heuristic(
+        self, heuristic: Heuristic, initial_q: float | None = None
+    ) -> None:
+        super().add_heuristic(heuristic, initial_q=initial_q)
+        for s in self._all_states:
+            self._seed_discounted_slot((s, heuristic.id), heuristic.id, initial_q)
+
+    def snapshot(self) -> dict[str, Any]:
+        states: dict[str, dict[str, Any]] = {}
+        for state in self._all_states:
+            total = self._total_n.get(state, 0.0)
+            if total == 0:
+                continue
+            n_disc_sum = sum(
+                self._disc_n.get((state, h_id), 0.0)
+                for (s, h_id) in self._stats
+                if s == state
+            )
+            states[f"{state[0]},{state[1]}"] = {
+                "N": int(total),
+                "N_disc": round(n_disc_sum, 3),
+                "heuristics": {
+                    h_id: {
+                        "Q": round(q, 6),
+                        "n": int(n),
+                        "n_disc": round(self._disc_n.get((state, h_id), 0.0), 3),
+                    }
+                    for (s, h_id), (q, n) in sorted(self._stats.items())
+                    if s == state
+                },
+            }
+        return {
+            "type": "discounted-ucb",
+            "params": {
+                "c": self.c,
+                "gamma": self.gamma,
+                "initial_q": self.initial_q,
+                "collapse_stagnation": self.collapse_stagnation,
+                "pool_limit": self.pool_limit,
+                "min_pulls_before_removal": self.min_pulls_before_removal,
+            },
+            "states": states,
+        }
+
+    def select(
+        self,
+        heuristics: list[Heuristic],
+        rng: random.Random,
+        state: SolverState | None = None,
+    ) -> Heuristic:
+        if not heuristics:
+            raise ValueError("Heuristic pool cannot be empty.")
+
+        s = self._resolve_state(state if state is not None else (0, 0))
+        for h in heuristics:
+            self._init_heuristic(h.id)
+
+        unpulled = [h for h in heuristics if self._stats[(s, h.id)][1] == 0.0]
+        if unpulled:
+            return rng.choice(unpulled)
+
+        total_disc_n = sum(self._disc_n[(s, h.id)] for h in heuristics)
+        ln_term = math.log(1.0 + total_disc_n)
+
+        scores: dict[str, float] = {}
+        for h in heuristics:
+            key = (s, h.id)
+            n_d = self._disc_n[key]
+            q_d = self._disc_r[key] / n_d if n_d > 0.0 else 0.0
+            eff_n = max(_MIN_DISC_N, n_d)
+            scores[h.id] = q_d + self.c * math.sqrt(ln_term / eff_n)
+
+        max_score = max(scores.values())
+        best = [h for h in heuristics if scores[h.id] == max_score]
+        return rng.choice(best)
+
+    def update(
+        self,
+        heuristic: Heuristic,
+        reward: float,
+        state: SolverState | None = None,
+    ) -> None:
+        s = self._resolve_state(state if state is not None else (0, 0))
+        self._init_heuristic(heuristic.id)
+
+        for st, h_id in list(self._disc_n):
+            if st != s:
+                continue
+            n_d = self._disc_n[(st, h_id)] * self.gamma
+            r_d = self._disc_r[(st, h_id)] * self.gamma
+            if 0.0 < n_d < _MIN_DISC_N:
+                r_d *= _MIN_DISC_N / n_d
+                n_d = _MIN_DISC_N
+            self._disc_n[(st, h_id)] = n_d
+            self._disc_r[(st, h_id)] = r_d
+
+        target = (s, heuristic.id)
+        new_r = self._disc_r[target] + reward
+        new_n = self._disc_n[target] + 1.0
+        self._disc_r[target] = new_r
+        self._disc_n[target] = new_n
+
+        _, old_raw_n = self._stats[target]
+        self._stats[target] = (new_r / new_n, old_raw_n + 1.0)
+        self._total_n[s] = self._total_n.get(s, 0.0) + 1.0

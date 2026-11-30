@@ -239,3 +239,65 @@ class TestAutoSAReheat:
 
         assert "reheat" not in AutoSAAcceptance().name
         assert "reheat=remaining" in AutoSAAcceptance(reheat="remaining").name
+
+
+class TestLexicographicSAAcceptance:
+    def test_feasible_mode_rejects_any_hard_violation_reintroduction(self) -> None:
+        from src.acceptance import LexicographicSAAcceptance
+        from src.evaluator_ref import INFEASIBILITY_WEIGHT
+
+        c = LexicographicSAAcceptance(p0_hard=0.9, p0_soft=0.9, iteration_budget=1000)
+        c.reset(50)  # H_curr == 0, S_curr == 50
+        rng = random.Random(0)
+        for step in range(50):
+            assert c.accepts(50, INFEASIBILITY_WEIGHT + 0, rng, step) is False
+
+    def test_infeasible_mode_always_accepts_hard_reduction_even_with_higher_soft(
+        self,
+    ) -> None:
+        from src.acceptance import LexicographicSAAcceptance
+        from src.evaluator_ref import INFEASIBILITY_WEIGHT
+
+        c = LexicographicSAAcceptance(iteration_budget=1000)
+        curr = 3 * INFEASIBILITY_WEIGHT + 10
+        cand = 2 * INFEASIBILITY_WEIGHT + 5000
+        c.reset(curr)
+        assert c.accepts(curr, cand, random.Random(0), 999) is True
+
+    def test_infeasible_mode_keeps_soft_uncooled_until_first_feasible_entry(
+        self,
+    ) -> None:
+        from src.acceptance import LexicographicSAAcceptance
+        from src.evaluator_ref import INFEASIBILITY_WEIGHT
+
+        c = LexicographicSAAcceptance(iteration_budget=1000, reheat="remaining")
+        curr = 2 * INFEASIBILITY_WEIGHT + 100
+        c.reset(curr)
+        t_soft_start = c.soft_temperature_for(0)
+        # At step 600 while still infeasible: hard cooled, soft stayed at T0_soft
+        assert c.hard_temperature_for(600) < c.hard_temperature_for(0)
+        assert c.soft_temperature_for(600) == pytest.approx(t_soft_start)
+
+        # Enter feasible mode at step 600 -> soft cools over remaining 400 steps
+        c.after_step(100, 600)
+        assert c.in_feasible_mode is True
+        assert c.soft_temperature_for(601) == pytest.approx(t_soft_start)
+        assert c.soft_temperature_for(1001) == pytest.approx(0.05)
+
+    def test_calibration_is_deterministic_from_seed(self) -> None:
+        from pathlib import Path
+
+        from src.acceptance import LexicographicSAAcceptance
+        from src.construct import build_initial
+        from src.parser import parse_archive
+
+        fixture = Path(__file__).parent / "fixtures" / "BrazilInstance1.xml"
+        instance = parse_archive(fixture.read_text(encoding="utf-8"))[0]
+        sol = build_initial(instance, random.Random(0))
+
+        c1 = LexicographicSAAcceptance(iteration_budget=500)
+        c2 = LexicographicSAAcceptance(iteration_budget=500)
+        c1.calibrate(instance, sol, random.Random(42))
+        c2.calibrate(instance, sol, random.Random(42))
+        assert c1.hard_temperature_for(0) == c2.hard_temperature_for(0)
+        assert c1.soft_temperature_for(0) == c2.soft_temperature_for(0)

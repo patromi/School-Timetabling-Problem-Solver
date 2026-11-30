@@ -59,6 +59,12 @@ from src.evaluator_ref import (
 from src.model import Instance, Solution
 
 _UNBOUNDED = 10**9
+_TOTAL_PROBES: int = 0
+
+
+def total_probes_done() -> int:
+    """Deterministic count of IncrementalEvaluator.probe() calls so far."""
+    return _TOTAL_PROBES
 
 
 class StructuralChangeError(Exception):
@@ -342,6 +348,8 @@ class IncrementalEvaluator:
         """Cost of `candidate`, leaving the state untouched. Falls back to a
         throwaway full evaluation if the candidate isn't structurally
         compatible."""
+        global _TOTAL_PROBES
+        _TOTAL_PROBES += 1
         try:
             transaction = self.evaluate(candidate)
         except StructuralChangeError:

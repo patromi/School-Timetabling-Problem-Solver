@@ -350,6 +350,186 @@ def test_kempe_chain_move_swaps_the_whole_connected_component():
         assert by_ref["C"] == "T1", "C shares no resource with A/B and must stay put"
 
 
+def test_kempe_chain_move_separates_clashing_events_via_bipartite_chain() -> None:
+    # Regression test for the non-bipartite Kempe bug: A and B BOTH sit at T1
+    # and clash on Teacher_1; Class_1 (of A) has lesson C at T2 (with Teacher_2,
+    # who is free at T1), while Teacher_1 is free at T2. A single-event move of
+    # A to T2 would clash with C on Class_1, and a non-bipartite graph connected
+    # A and B directly at T1, moving BOTH to T2 and keeping the clash. Bipartite
+    # Kempe swaps {A} <-> {C}, leaving B at T1 and resolving the clash to 0.
+    from src.evaluator_ref import total_cost
+
+    instance = parse_archive(
+        """<HighSchoolTimetableArchive>
+  <Instances>
+    <Instance Id="I_KempeBipartite">
+      <MetaData><Name>KempeBipartite</Name></MetaData>
+      <Times>
+        <TimeGroups></TimeGroups>
+        <Time Id="T1"><Name>T1</Name></Time>
+        <Time Id="T2"><Name>T2</Name></Time>
+      </Times>
+      <Resources>
+        <ResourceTypes>
+          <ResourceType Id="Teacher"><Name>Teacher</Name></ResourceType>
+          <ResourceType Id="Class"><Name>Class</Name></ResourceType>
+        </ResourceTypes>
+        <ResourceGroups></ResourceGroups>
+        <Resource Id="Tch1"><Name>Tch1</Name><ResourceType Reference="Teacher"/></Resource>
+        <Resource Id="Tch2"><Name>Tch2</Name><ResourceType Reference="Teacher"/></Resource>
+        <Resource Id="Cls1"><Name>Cls1</Name><ResourceType Reference="Class"/></Resource>
+        <Resource Id="Cls2"><Name>Cls2</Name><ResourceType Reference="Class"/></Resource>
+      </Resources>
+      <Events>
+        <EventGroups></EventGroups>
+        <Event Id="A">
+          <Name>A</Name><Duration>1</Duration>
+          <Resources>
+            <Resource Reference="Tch1"><Role>T</Role></Resource>
+            <Resource Reference="Cls1"><Role>C</Role></Resource>
+          </Resources>
+        </Event>
+        <Event Id="B">
+          <Name>B</Name><Duration>1</Duration>
+          <Resources>
+            <Resource Reference="Tch1"><Role>T</Role></Resource>
+            <Resource Reference="Cls2"><Role>C</Role></Resource>
+          </Resources>
+        </Event>
+        <Event Id="C">
+          <Name>C</Name><Duration>1</Duration>
+          <Resources>
+            <Resource Reference="Tch2"><Role>T</Role></Resource>
+            <Resource Reference="Cls1"><Role>C</Role></Resource>
+          </Resources>
+        </Event>
+      </Events>
+      <Constraints>
+        <AvoidClashesConstraint Id="NoClashes">
+          <Name>NoClashes</Name>
+          <Required>true</Required>
+          <Weight>1</Weight>
+          <CostFunction>Linear</CostFunction>
+          <AppliesTo>
+            <Resources>
+              <Resource Reference="Tch1"/>
+              <Resource Reference="Tch2"/>
+              <Resource Reference="Cls1"/>
+              <Resource Reference="Cls2"/>
+            </Resources>
+          </AppliesTo>
+        </AvoidClashesConstraint>
+      </Constraints>
+    </Instance>
+  </Instances>
+</HighSchoolTimetableArchive>"""
+    )[0]
+    solution = Solution(
+        instance_ref=instance.id,
+        events=[
+            SolutionEvent(event_ref="A", time_ref="T1", duration=1),
+            SolutionEvent(event_ref="B", time_ref="T1", duration=1),
+            SolutionEvent(event_ref="C", time_ref="T2", duration=1),
+        ],
+    )
+    assert total_cost(instance, solution) > 0
+
+    resolved = 0
+    for seed in range(20):
+        new_solution = kempe_chain_move(instance, solution, random.Random(seed))
+        by_ref = {se.event_ref: se.time_ref for se in new_solution.events}
+        # A and B must not be moved together on every call; whenever defect
+        # targeting fires, {A, C} swap and total cost drops to 0.
+        if total_cost(instance, new_solution) == 0:
+            resolved += 1
+            assert by_ref["A"] != by_ref["B"]
+    assert resolved >= 10, (
+        f"expected defect Kempe to resolve clash often, got {resolved}/20"
+    )
+
+
+def test_kempe_chain_move_swaps_multi_period_block_against_single_periods() -> None:
+    # Double lesson D (dur=2 at Mon_1..Mon_2) shares Class C1 with two single
+    # lessons S1 (Tue_1) and S2 (Tue_2). Window Kempe swaps D -> Tue_1 and
+    # S1 -> Mon_1, S2 -> Mon_2 without creating clashes or overflowing days.
+    from src.evaluator_ref import total_cost
+
+    instance = parse_archive(
+        """<HighSchoolTimetableArchive>
+  <Instances>
+    <Instance Id="I_KempeBlock">
+      <MetaData><Name>KempeBlock</Name></MetaData>
+      <Times>
+        <TimeGroups>
+          <Day Id="Mon"><Name>Mon</Name></Day>
+          <Day Id="Tue"><Name>Tue</Name></Day>
+        </TimeGroups>
+        <Time Id="Mon_1"><Name>Mon_1</Name><Day Reference="Mon"/></Time>
+        <Time Id="Mon_2"><Name>Mon_2</Name><Day Reference="Mon"/></Time>
+        <Time Id="Tue_1"><Name>Tue_1</Name><Day Reference="Tue"/></Time>
+        <Time Id="Tue_2"><Name>Tue_2</Name><Day Reference="Tue"/></Time>
+      </Times>
+      <Resources>
+        <ResourceTypes>
+          <ResourceType Id="Class"><Name>Class</Name></ResourceType>
+        </ResourceTypes>
+        <ResourceGroups></ResourceGroups>
+        <Resource Id="C1"><Name>C1</Name><ResourceType Reference="Class"/></Resource>
+      </Resources>
+      <Events>
+        <EventGroups></EventGroups>
+        <Event Id="D">
+          <Name>D</Name><Duration>2</Duration>
+          <Resources><Resource Reference="C1"><Role>C</Role></Resource></Resources>
+        </Event>
+        <Event Id="S1">
+          <Name>S1</Name><Duration>1</Duration>
+          <Resources><Resource Reference="C1"><Role>C</Role></Resource></Resources>
+        </Event>
+        <Event Id="S2">
+          <Name>S2</Name><Duration>1</Duration>
+          <Resources><Resource Reference="C1"><Role>C</Role></Resource></Resources>
+        </Event>
+      </Events>
+      <Constraints>
+        <AvoidClashesConstraint Id="NoClashes">
+          <Name>NoClashes</Name>
+          <Required>true</Required>
+          <Weight>1</Weight>
+          <CostFunction>Linear</CostFunction>
+          <AppliesTo><Resources><Resource Reference="C1"/></Resources></AppliesTo>
+        </AvoidClashesConstraint>
+      </Constraints>
+    </Instance>
+  </Instances>
+</HighSchoolTimetableArchive>"""
+    )[0]
+    solution = Solution(
+        instance_ref=instance.id,
+        events=[
+            SolutionEvent(event_ref="D", time_ref="Mon_1", duration=2),
+            SolutionEvent(event_ref="S1", time_ref="Tue_1", duration=1),
+            SolutionEvent(event_ref="S2", time_ref="Tue_2", duration=1),
+        ],
+    )
+    assert total_cost(instance, solution) == 0
+
+    block_swapped = 0
+    for seed in range(20):
+        new_solution = kempe_chain_move(instance, solution, random.Random(seed))
+        assert total_cost(instance, new_solution) == 0
+        by_ref = {se.event_ref: se.time_ref for se in new_solution.events}
+        assert by_ref in (
+            {"D": "Tue_1", "S1": "Mon_1", "S2": "Mon_2"},
+            {"D": "Mon_1", "S1": "Tue_2", "S2": "Tue_1"},
+        )
+        if by_ref["D"] == "Tue_1":
+            block_swapped += 1
+    assert block_swapped > 0, (
+        "expected D (dur=2) <-> (S1, S2) swap on at least one seed"
+    )
+
+
 def test_kempe_chain_move_raises_with_fewer_than_two_times():
     instance = parse_archive(
         """<HighSchoolTimetableArchive>
