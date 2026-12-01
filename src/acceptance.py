@@ -453,6 +453,8 @@ class LexicographicSAAcceptance:
             )
         if ds_pos:
             ds_pos.sort()
+            # Floor at 5 % of the smallest positive ΔS: prevents over-aggressive
+            # cooling on landscapes where even the minimum worsening is large.
             self._eff_t_end_soft = max(self._t_end_soft, 0.05 * ds_pos[0])
             self._t0_soft = max(
                 self._eff_t_end_soft,
@@ -526,6 +528,12 @@ class LexicographicSAAcceptance:
         self._last_step = step
         if not self._in_feasible_mode and current_cost // INFEASIBILITY_WEIGHT == 0:
             self._in_feasible_mode = True
+            # First feasible entry: on_first_feasible() will re-anchor a second
+            # time after calibration finishes.  For iteration-budget mode both
+            # anchors are equivalent; for time-budget mode the second (post-
+            # calibration) anchor is the precise one.  Re-entry after a
+            # perturbation (soft_calibrated_on_feasible already True) is
+            # handled here because on_first_feasible() is never called again.
             self._reanchor_window(step + 1)
 
     def pause(self, seconds: float) -> None:

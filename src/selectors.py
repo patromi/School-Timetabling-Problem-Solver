@@ -467,6 +467,15 @@ class DiscountedUCBSelector(UCBSelector):
         reward: float,
         state: SolverState | None = None,
     ) -> None:
+        """Update discounted statistics for the pulled heuristic.
+
+        Discounting is applied per-state (only arms in the visited state
+        are discounted), not globally across all states as in the original
+        Garivier & Moulines (2011) formulation.  Arms in unvisited states
+        keep their current n_gamma frozen until that state is next visited;
+        this preserves exploration bonuses in rarely-visited states rather
+        than letting them grow without bound from global discounting.
+        """
         s = self._resolve_state(state if state is not None else (0, 0))
         self._init_heuristic(heuristic.id)
 

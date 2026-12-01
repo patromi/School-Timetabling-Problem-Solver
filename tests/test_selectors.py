@@ -346,15 +346,14 @@ def test_ucb_2state_has_two_active_states() -> None:
 
 def test_ucb_2state_collapses_stagnation_in_select_and_update() -> None:
     sel = UCBSelector(collapse_stagnation=True)
-    rng = random.Random(0)
     state_low: SolverState = (1, 0)
     state_high: SolverState = (1, 2)
 
     # An update in stagnation=2 should land in the same cell as stagnation=0
     sel.update(H[0], 1.0, state=state_high)
-    q_high, n_high = sel._stats[((1, 0), H[0].id)]
+    _q_high, n_high = sel._stats[((1, 0), H[0].id)]
     sel.update(H[0], 0.0, state=state_low)
-    q_both, n_both = sel._stats[((1, 0), H[0].id)]
+    _q_both, n_both = sel._stats[((1, 0), H[0].id)]
 
     # Both updates went to (1, 0); n should be 2
     assert n_high == 1.0
@@ -427,6 +426,29 @@ def test_discounted_ucb_preserves_raw_total_pulls_for_pruning() -> None:
     # raw total_pulls is 25 > 20, so weak is eligible and pruned.
     assert sel.total_pulls(weak) == 25.0
     assert sel.try_remove_weakest(pool) is weak
+
+
+def test_discounted_ucb_discounts_per_state_not_globally() -> None:
+    """Arms in an unvisited state must not be discounted by another state's activity."""
+    from src.selectors import _PRIOR_WEIGHT
+
+    sel = DiscountedUCBSelector(gamma=0.9)
+    sel.add_heuristic(H[0])
+    sel.add_heuristic(H[1])
+
+    state_a: SolverState = (0, 0)
+    state_b: SolverState = (1, 0)
+
+    # Pull exclusively in state_a 100 times.
+    for _ in range(100):
+        sel.update(H[0], 1.0, state=state_a)
+
+    # state_b was never visited: n_disc there must equal the initial prior weight,
+    # not ~_PRIOR_WEIGHT * 0.9^100 ≈ 0 (which global discounting would produce).
+    n_disc_b = sel._disc_n[(state_b, H[0].id)]
+    assert n_disc_b == pytest.approx(_PRIOR_WEIGHT), (
+        f"per-state design: state_b n_disc should be {_PRIOR_WEIGHT}, got {n_disc_b}"
+    )
 
 
 def test_discounted_ucb_respects_initial_q_map_prior() -> None:

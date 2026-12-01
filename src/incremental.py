@@ -63,7 +63,13 @@ _TOTAL_PROBES: int = 0
 
 
 def total_probes_done() -> int:
-    """Deterministic count of IncrementalEvaluator.probe() calls so far."""
+    """Process-lifetime call counter for IncrementalEvaluator.probe().
+
+    The absolute value is not deterministic (depends on how many probes
+    were made before this call in the process lifetime).  Only the
+    per-step delta — difference between two consecutive calls — is
+    meaningful for work-scaling heuristics.
+    """
     return _TOTAL_PROBES
 
 
