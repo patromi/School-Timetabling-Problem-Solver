@@ -644,11 +644,15 @@ def run_stage(out: Path, grid: Grid, stage: str, workers: int) -> None:
     if pending:
         new_file = not path.exists()
         with path.open("a", newline="", encoding="utf-8") as f:
-            # dopisując do starszego pliku trzymamy się jego nagłówka
+            # dopisując do starszego pliku trzymamy się jego nagłówka;
+            # pusty plik (np. po nieudanym git lfs pull) traktujemy jak nowy
             fields = CSV_FIELDS
             if not new_file:
                 with path.open(newline="", encoding="utf-8") as existing:
-                    fields = next(csv.reader(existing))
+                    try:
+                        fields = next(csv.reader(existing))
+                    except StopIteration:
+                        new_file = True  # plik pusty — zacznij od nagłówka
             writer = csv.DictWriter(f, fieldnames=fields, extrasaction="ignore")
             if new_file:
                 writer.writeheader()
