@@ -29,6 +29,9 @@
 #                       start serwera do 2 h, limit eksperymentu 3 dni,
 #                       wyniki w data/results/exp_l1_r1.csv
 #   --obl2              Użyj obl2 zamiast obl1
+#   --pmem[=NODE]       Użyj węzła pmem (domyślnie pmem-1; opcjonalnie np.
+#                       --pmem=pmem-3); partycja pmem, 96 wątków, 192 GB,
+#                       90 workerów (nadpisuje -w i -p eksperymentu)
 #   --dry-run           Wypisz komendy bez uruchamiania
 #
 # Przykłady:
@@ -37,6 +40,8 @@
 #   bash scripts/submit_llm_experiments.sh -A <KONTO>                                      # pełny
 #   bash scripts/submit_llm_experiments.sh -A <KONTO> --r1                                 # R1, 3 warianty
 #   bash scripts/submit_llm_experiments.sh -A <KONTO> --r1 -n 2 -t 60 -i "BR-SA-00"        # próba R1
+#   bash scripts/submit_llm_experiments.sh -A <KONTO> --pmem                               # pmem-1
+#   bash scripts/submit_llm_experiments.sh -A <KONTO> --pmem=pmem-3 -n 5 -t 120            # pmem-3
 
 set -euo pipefail
 
@@ -50,6 +55,7 @@ INSTANCES="BR-SA-00 BR-SN-00 FI-WP-06 FI-MP-06 GR-P3-10 GR-PA-08 GR-H1-97 ZA-LW-
 WORKERS=96
 DRY_RUN=0
 OBL_NODE="obl1"
+PMEM_NODE=""
 VLLM_PORT=8000
 VARIANTS="none a"
 EXP_TIME=""
@@ -64,11 +70,13 @@ while [[ $# -gt 0 ]]; do
         -I)        ITERATIONS="$2"; shift 2 ;;
         -n)        NUM_SEEDS="$2"; SEEDS_SET=1; shift 2 ;;
         -i)        INSTANCES="$2"; INSTANCES_SET=1; shift 2 ;;
-        -w)        WORKERS="$2"; shift 2 ;;
+        -w)        WORKERS="$2"; WORKERS_EXPLICIT=1; shift 2 ;;
         -V)        VARIANTS="$2"; VARIANTS_SET=1; shift 2 ;;
         --exp-time) EXP_TIME="$2"; shift 2 ;;
         --r1)      R1=1; shift ;;
         --obl2)    OBL_NODE="obl2"; shift ;;
+        --pmem)    PMEM_NODE="pmem-1"; shift ;;
+        --pmem=*)  PMEM_NODE="${1#--pmem=}"; shift ;;
         --dry-run) DRY_RUN=1; shift ;;
         *)         echo "Nieznana opcja: $1" >&2; exit 1 ;;
     esac
@@ -104,6 +112,22 @@ fi
 
 SEEDS=$(seq -s' ' 0 $(( NUM_SEEDS - 1 )))
 
+# ── węzeł CPU: obl (domyślny) albo pmem ──────────────────────────────────
+# Specyfikacja pmem-[1-6]: Intel Xeon Gold 6252N, 2×24 rdzeni = 96 wątków,
+# 192 GB RAM. Wartości nadpisują #SBATCH z slurm_exp_l1_llm.sh.
+if [[ -n "$PMEM_NODE" ]]; then
+    CPU_NODE="$PMEM_NODE"
+    CPU_PARTITION="pmem"
+    CPU_CPUS=96
+    CPU_MEM="192G"
+    [[ -z "${WORKERS_EXPLICIT:-}" ]] && WORKERS=90  # 96 wątków - 6 dla sys/sandbox
+else
+    CPU_NODE="$OBL_NODE"
+    CPU_PARTITION="obl"
+    CPU_CPUS=128
+    CPU_MEM="256G"
+fi
+
 # katalog repo: bieżący (uruchamiaj z katalogu projektu); PROJ=... nadpisuje
 PROJ="${PROJ:-$PWD}"
 SCRIPTS="$PROJ/scripts"
@@ -130,7 +154,7 @@ echo "Konto       : $ACCOUNT"
 echo "Model vLLM  : $MODEL  (serwer: $VLLM_SCRIPT_NAME)"
 echo "Warianty LLM: $VARIANTS"
 echo "max_tokens  : $LLM_MAX_TOKENS  timeout HTTP: ${LLM_HTTP_TIMEOUT}s"
-echo "Node CPU    : $OBL_NODE (cały węzeł)"
+echo "Node CPU    : $CPU_NODE ($CPU_PARTITION, $CPU_CPUS wątków, $CPU_MEM)"
 echo "Instancje   : $INSTANCES"
 echo "Seedy       : $SEEDS"
 if [[ -n "$ITERATIONS" ]]; then
@@ -174,8 +198,8 @@ fi
 echo "   Job ID vLLM: $VLLM_JOB"
 echo ""
 
-# ── 2. EXP-L1 na obl (startuje razem z vLLM, czeka na /health) ───────────
-echo ">> Submituję: EXP-L1 (na $OBL_NODE, po starcie vLLM job $VLLM_JOB) ..."
+# ── 2. EXP-L1 na węźle CPU (startuje razem z vLLM, czeka na /health) ────
+echo ">> Submituję: EXP-L1 (na $CPU_NODE / $CPU_PARTITION, po starcie vLLM job $VLLM_JOB) ..."
 EXP_ENV="ALL,PROJ=${PROJ},VLLM_HOST=hgx2,VLLM_PORT=${VLLM_PORT},VLLM_MODEL=${MODEL}"
 EXP_ENV="${EXP_ENV},EXP_INSTANCES=${INSTANCES},EXP_SEEDS=${SEEDS}"
 EXP_ENV="${EXP_ENV},EXP_TIME_LIMIT=${TIME_LIMIT},EXP_WORKERS=${WORKERS}"
@@ -186,7 +210,10 @@ EXP_ENV="${EXP_ENV},VLLM_WAIT_S=${VLLM_WAIT_S}"
 
 EXP_JOB=$(sbatch_cmd \
     -A "$ACCOUNT" \
-    -w "$OBL_NODE" \
+    -p "$CPU_PARTITION" \
+    -w "$CPU_NODE" \
+    --cpus-per-task "$CPU_CPUS" \
+    --mem "$CPU_MEM" \
     --time="${EXP_TIME}" \
     --dependency="after:${VLLM_JOB}" \
     --export="${EXP_ENV}" \
@@ -216,7 +243,7 @@ if [[ $R1 -eq 1 ]]; then
 else
     echo " vLLM server : job $VLLM_JOB  (hgx2, limit ${VLLM_H}h)"
 fi
-echo " EXP-L1      : job $EXP_JOB  ($OBL_NODE, limit $EXP_TIME)"
+echo " EXP-L1      : job $EXP_JOB  ($CPU_NODE/$CPU_PARTITION, limit $EXP_TIME)"
 echo " strażnik    : job $CANCEL_JOB"
 echo ""
 echo " Monitoruj:  squeue -u \$USER"
