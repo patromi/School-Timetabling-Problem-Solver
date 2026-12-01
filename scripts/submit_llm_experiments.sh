@@ -119,7 +119,7 @@ if [[ -n "$PMEM_NODE" ]]; then
     CPU_NODE="$PMEM_NODE"
     CPU_PARTITION="pmem"
     CPU_CPUS=96
-    CPU_MEM="192G"
+    CPU_MEM="0"   # --mem 0 = cała dostępna pamięć węzła (jak inne skrypty z --exclusive)
     [[ -z "${WORKERS_EXPLICIT:-}" ]] && WORKERS=90  # 96 wątków - 6 dla sys/sandbox
 else
     CPU_NODE="$OBL_NODE"
