@@ -17,12 +17,10 @@
 #   sbatch -A <KONTO> scripts/slurm_exp_l1_llm.sh
 
 #SBATCH -J exp_l1_llm
-# węzły obl1/obl2 (CPU) są w partycji obl -- nie hgx, jak podaje instrukcja
+# domyślna partycja obl; nadpisz z CLI: sbatch -p pmem ... scripts/slurm_exp_l1_llm.sh
 #SBATCH -p obl
-#SBATCH -w obl1
 #SBATCH --exclusive
-#SBATCH --cpus-per-task 128
-#SBATCH --mem 256G
+#SBATCH --mem 0
 #SBATCH -t 03:00:00
 #SBATCH -o slurm_exp_l1_%j.out
 #SBATCH -e slurm_exp_l1_%j.err

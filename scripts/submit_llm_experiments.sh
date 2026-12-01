@@ -212,8 +212,6 @@ EXP_JOB=$(sbatch_cmd \
     -A "$ACCOUNT" \
     -p "$CPU_PARTITION" \
     -w "$CPU_NODE" \
-    --cpus-per-task "$CPU_CPUS" \
-    --mem "$CPU_MEM" \
     --time="${EXP_TIME}" \
     --dependency="after:${VLLM_JOB}" \
     --export="${EXP_ENV}" \
