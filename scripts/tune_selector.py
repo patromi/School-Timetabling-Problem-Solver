@@ -66,6 +66,7 @@ import json
 import os
 import random
 import sys
+import tempfile
 import time
 from collections import defaultdict
 from concurrent.futures import ProcessPoolExecutor, as_completed
@@ -630,44 +631,70 @@ def stage_tasks(out: Path, grid: Grid, stage: str) -> list[Task]:
     return test_tasks(out, grid, stage)
 
 
+def _safe_print(*args: object) -> None:
+    """print() odporny na EIO — stdout idzie przez SLURM do pliku na NFS."""
+    try:
+        print(*args, flush=True)
+    except OSError:
+        pass
+
+
 def run_stage(out: Path, grid: Grid, stage: str, workers: int) -> None:
     tasks = stage_tasks(out, grid, stage)
     path = out / f"{stage}.csv"
     done = {(r["config_id"], r["instance"], r["seed"]) for r in read_rows(path)}
     pending = [t for t in tasks if (t[0].id, t[1], t[2]) not in done]
-    print(
+    _safe_print(
         f"\n=== {stage}: {len(tasks)} przebiegów, zrobione {len(tasks) - len(pending)}, "
-        f"do zrobienia {len(pending)} ===",
-        flush=True,
+        f"do zrobienia {len(pending)} ==="
     )
     failed = 0
     if pending:
-        new_file = not path.exists()
-        with path.open("a", newline="", encoding="utf-8") as f:
-            # dopisując do starszego pliku trzymamy się jego nagłówka;
-            # pusty plik (np. po nieudanym git lfs pull) traktujemy jak nowy
-            fields = CSV_FIELDS
-            if not new_file:
+        # dopisując do starszego pliku trzymamy się jego nagłówka;
+        # pusty plik (np. po nieudanym git lfs pull) traktujemy jak nowy
+        fields = CSV_FIELDS
+        dest_new = not path.exists()
+        if not dest_new:
+            try:
                 with path.open(newline="", encoding="utf-8") as existing:
                     try:
                         fields = next(csv.reader(existing))
                     except StopIteration:
-                        new_file = True  # plik pusty — zacznij od nagłówka
-            writer = csv.DictWriter(f, fieldnames=fields, extrasaction="ignore")
-            if new_file:
+                        dest_new = True  # plik pusty — zacznij od nagłówka
+            except OSError:
+                pass
+        # piszemy do /tmp (lokalny dysk węzła) żeby uniknąć EIO na NFS
+        # podczas długiego przebiegu; wyniki dołączamy do path jednorazowo po zakończeniu
+        fd, tmp_name = tempfile.mkstemp(suffix=f"_{stage}.csv", prefix="tune_")
+        try:
+            with os.fdopen(fd, "w", newline="", encoding="utf-8") as tmp_f:
+                writer = csv.DictWriter(tmp_f, fieldnames=fields, extrasaction="ignore")
                 writer.writeheader()
-            with ProcessPoolExecutor(max_workers=workers) as pool:
-                futures = {pool.submit(run_task, t): t for t in pending}
-                for n, future in enumerate(as_completed(futures), 1):
-                    task = futures[future]
-                    try:
-                        writer.writerow(future.result())
-                        f.flush()
-                    except Exception as exc:  # jeden błąd nie przerywa etapu
-                        failed += 1
-                        print(f"BŁĄD {task[0].id} {task[1]} seed {task[2]}: {exc!r}")
-                    if n % max(1, len(pending) // 20) == 0:
-                        print(f"  {stage}: {n}/{len(pending)}", flush=True)
+                with ProcessPoolExecutor(max_workers=workers) as pool:
+                    futures = {pool.submit(run_task, t): t for t in pending}
+                    for n, future in enumerate(as_completed(futures), 1):
+                        task = futures[future]
+                        try:
+                            writer.writerow(future.result())
+                            tmp_f.flush()
+                        except Exception as exc:  # jeden błąd nie przerywa etapu
+                            failed += 1
+                            _safe_print(
+                                f"BŁĄD {task[0].id} {task[1]} seed {task[2]}: {exc!r}"
+                            )
+                        if n % max(1, len(pending) // 20) == 0:
+                            _safe_print(f"  {stage}: {n}/{len(pending)}")
+            # jednorazowy zapis wyników do NFS po zakończeniu puli
+            out.mkdir(parents=True, exist_ok=True)
+            with open(tmp_name, newline="", encoding="utf-8") as src:
+                new_rows = list(csv.DictReader(src))
+            with path.open("a", newline="", encoding="utf-8") as dst:
+                w2 = csv.DictWriter(dst, fieldnames=fields, extrasaction="ignore")
+                if dest_new:
+                    w2.writeheader()
+                w2.writerows(new_rows)
+        finally:
+            Path(tmp_name).unlink(missing_ok=True)
     if failed:
         raise SystemExit(f"Etap {stage}: {failed} przebiegów zakończonych błędem.")
 
