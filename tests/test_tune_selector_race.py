@@ -74,3 +74,10 @@ def test_epsilon_defaults_keep_old_config_ids() -> None:
     assert "|eps=" not in cfg.id
     tuned = Config("epsilon-greedy", t0=0.01, idle=6000, epsilon=0.2, eps_alpha=0.01)
     assert "eps=0.2" in tuned.id
+
+
+def test_t_end_default_keeps_old_ids_and_is_tuned() -> None:
+    assert "t_end" not in Config("random", t0=0.01, idle=6000).id
+    assert "|t_end=0.5" in Config("random", t0=0.01, idle=6000, t_end=0.5).id
+    for selector in RACE_SELECTORS:
+        assert "t_end" in {p.name for p in RACE_SPACES[selector]}
