@@ -12,6 +12,11 @@
 #       scripts/slurm_tune_selector.sh                     # druga runda (tuning_v2)
 #   TUNE_V3=1 sbatch -A inz_school_tt --export=ALL \
 #       scripts/slurm_tune_selector.sh                     # trzecia runda: nagroda (tuning_v3)
+#   TUNE_V4=1 sbatch -A inz_school_tt --export=ALL \
+#       scripts/slurm_tune_selector.sh                     # czwarta runda: F-race (tuning_v4)
+#   TUNE_V4=1 TUNE_SHORT=1 TUNE_OUT=data/results/tuning_v4_proba \
+#       sbatch -A inz_school_tt --export=ALL -t 00:30:00 \
+#       scripts/slurm_tune_selector.sh                     # próba czwartej rundy
 #   TUNE_V2=1 TUNE_SHORT=1 TUNE_OUT=data/results/tuning_v2_proba \
 #       sbatch -A inz_school_tt --export=ALL -t 00:30:00 \
 #       scripts/slurm_tune_selector.sh                     # próba drugiej rundy
@@ -30,7 +35,10 @@
 set -euo pipefail
 
 PROJ="${PROJ:-$SLURM_SUBMIT_DIR}"
-if [[ "${TUNE_V3:-0}" == "1" ]]; then
+if [[ "${TUNE_V4:-0}" == "1" ]]; then
+    STAGES="${TUNE_STAGES:-race race_final test4_100 test4_300 report4}"
+    OUT="${TUNE_OUT:-data/results/tuning_v4}"
+elif [[ "${TUNE_V3:-0}" == "1" ]]; then
     STAGES="${TUNE_STAGES:-reward100 reward300 report3}"
     OUT="${TUNE_OUT:-data/results/tuning_v3}"
 elif [[ "${TUNE_V2:-0}" == "1" ]]; then
