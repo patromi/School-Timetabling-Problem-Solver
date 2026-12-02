@@ -42,7 +42,8 @@ konfiguracjach wygranych w drugiej rundzie (V2_BEST):
 Czwarta runda (--stages race race_final test4_100 test4_300 report4, domyślnie
 do data/results/tuning_v4) stroi łącznie SA i selektor metodą Iterated F-race
 (src/frace.py), osobno dla random, epsilon-greedy i UCB, z tym samym budżetem.
-Liczona ewaluatorem zgodnym z HSEval (PR #90); perturbacje wyłączone:
+Strojone są T0 i t_end SA oraz parametry selektora. Liczona ewaluatorem
+zgodnym z HSEval (PR #90); perturbacje wyłączone:
 
   race        3 wyścigi naraz, 100k iteracji, 6 inst., seedy 500+
               (krok wyścigu = jeden seed na 6 instancjach), do 3500
@@ -166,6 +167,7 @@ CSV_FIELDS = [
     "reward",
     "epsilon",
     "eps_alpha",
+    "t_end",
     "instance",
     "seed",
     "iterations",
@@ -321,6 +323,8 @@ class Config:
     # epsilon-greedy; domyślne jak w EpsilonGreedySelector (rundy 1-3)
     epsilon: float = 0.1
     eps_alpha: float = 0.05
+    # końcowa temperatura SA; 1 jak w AutoSAAcceptance (rundy 1-3)
+    t_end: float = 1.0
 
     @property
     def id(self) -> str:
@@ -329,6 +333,8 @@ class Config:
             suffix += f"|nagroda={self.reward}"
         if (self.epsilon, self.eps_alpha) != (0.1, 0.05):
             suffix += f"|eps={self.epsilon:g}|eps_a={self.eps_alpha:g}"
+        if self.t_end != 1.0:
+            suffix += f"|t_end={self.t_end:g}"
         return (
             f"{self.selector}|t0={self.t0:g}|idle={self.idle}|c={self.c:g}"
             f"|a={self.alpha:g}|b={self.bonus:g}|s={self.states}{suffix}"
@@ -399,7 +405,10 @@ def run_task(task: Task) -> Row:
     inf0, obj0 = evaluate_cost_components(instance, initial)
     selector, pool = _make_selector(cfg, instance, list(MANUAL_HEURISTICS))
     acceptance = AutoSAAcceptance(
-        t0_factor=cfg.t0, iteration_budget=iterations, reheat="remaining"
+        t0_factor=cfg.t0,
+        t_end=cfg.t_end,
+        iteration_budget=iterations,
+        reheat="remaining",
     )
 
     log_file = None
@@ -497,6 +506,7 @@ def read_rows(path: Path) -> list[Row]:
         # pliki sprzed czwartej rundy: domyślne epsilon-greedy
         r["epsilon"] = float(r.get("epsilon") or 0.1)
         r["eps_alpha"] = float(r.get("eps_alpha") or 0.05)
+        r["t_end"] = float(r.get("t_end") or 1.0)
     return rows
 
 
@@ -517,6 +527,7 @@ def config_of(row: Row) -> Config:
         reward=row["reward"],
         epsilon=row["epsilon"],
         eps_alpha=row["eps_alpha"],
+        t_end=row["t_end"],
     )
 
 
@@ -704,15 +715,20 @@ V2_BEST = {
 
 RACE_SELECTORS = ("random", "epsilon-greedy", "ucb")
 _T0 = Param("t0", "real", 1e-4, 1e-1, log=True)
+# temperatura końcowa w jednostkach kosztu: przy 1 pogorszenie o 1 punkt miękki
+# przechodzi na końcu z prawdopodobieństwem ok. 37%
+_T_END = Param("t_end", "real", 1e-2, 10.0, log=True)
 RACE_SPACES: dict[str, ParamSpace] = {
-    "random": (_T0,),
+    "random": (_T0, _T_END),
     "epsilon-greedy": (
         _T0,
+        _T_END,
         Param("epsilon", "real", 0.01, 0.5, log=True),
         Param("alpha", "real", 1e-3, 0.2, log=True),
     ),
     "ucb": (
         _T0,
+        _T_END,
         Param("c", "real", 1e-3, 1.0, log=True),
         Param("alpha", "real", 1e-3, 0.2, log=True),
         Param("bonus", "real", 0.0, 1.0),
@@ -730,7 +746,13 @@ RACE_RNG_SEED = {"random": 4001, "epsilon-greedy": 4002, "ucb": 4003}
 
 def config_from_point(selector: str, point: Point) -> Config:
     """Konfiguracja wyścigu -> konfiguracja solvera."""
-    base = Config(selector, t0=float(point["t0"]), idle=RACE_IDLE, perturb=False)
+    base = Config(
+        selector,
+        t0=float(point["t0"]),
+        idle=RACE_IDLE,
+        perturb=False,
+        t_end=float(point["t_end"]),
+    )
     if selector == "epsilon-greedy":
         return replace(
             base, epsilon=float(point["epsilon"]), eps_alpha=float(point["alpha"])
@@ -750,11 +772,12 @@ def config_from_point(selector: str, point: Point) -> Config:
 
 def point_from_config(cfg: Config) -> Point:
     """Odwrotność config_from_point (do odczytu wyników wyścigu z CSV)."""
+    sa: Point = {"t0": cfg.t0, "t_end": cfg.t_end}
     if cfg.selector == "epsilon-greedy":
-        return {"t0": cfg.t0, "epsilon": cfg.epsilon, "alpha": cfg.eps_alpha}
+        return {**sa, "epsilon": cfg.epsilon, "alpha": cfg.eps_alpha}
     if cfg.selector == "ucb":
         return {
-            "t0": cfg.t0,
+            **sa,
             "c": cfg.c,
             "alpha": cfg.alpha,
             "bonus": cfg.bonus,
@@ -762,7 +785,7 @@ def point_from_config(cfg: Config) -> Point:
             "reward": cfg.reward,
             "idle": cfg.idle,
         }
-    return {"t0": cfg.t0}
+    return sa
 
 
 def race_settings(grid: Grid) -> list[RaceSettings]:
