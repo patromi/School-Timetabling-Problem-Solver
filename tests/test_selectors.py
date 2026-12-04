@@ -5,6 +5,7 @@ import random
 import pytest
 from src.heuristics import Heuristic
 from src.selectors import (
+    DiscountedUCBSelector,
     EpsilonGreedySelector,
     RandomSelector,
     SolverState,
@@ -345,15 +346,14 @@ def test_ucb_2state_has_two_active_states() -> None:
 
 def test_ucb_2state_collapses_stagnation_in_select_and_update() -> None:
     sel = UCBSelector(collapse_stagnation=True)
-    rng = random.Random(0)
     state_low: SolverState = (1, 0)
     state_high: SolverState = (1, 2)
 
     # An update in stagnation=2 should land in the same cell as stagnation=0
     sel.update(H[0], 1.0, state=state_high)
-    q_high, n_high = sel._stats[((1, 0), H[0].id)]
+    _q_high, n_high = sel._stats[((1, 0), H[0].id)]
     sel.update(H[0], 0.0, state=state_low)
-    q_both, n_both = sel._stats[((1, 0), H[0].id)]
+    _q_both, n_both = sel._stats[((1, 0), H[0].id)]
 
     # Both updates went to (1, 0); n should be 2
     assert n_high == 1.0
@@ -375,3 +375,92 @@ def test_ucb_6state_still_works_after_change() -> None:
     sel.update(H[0], 0.0, state=(0, 2))
     assert sel._stats[((0, 0), H[0].id)][1] == 1.0
     assert sel._stats[((0, 2), H[0].id)][1] == 1.0
+
+
+# ---------------------------------------------------------------------------
+# DiscountedUCBSelector — non-stationary adaptation
+# ---------------------------------------------------------------------------
+
+
+def test_discounted_ucb_recovers_neglected_arm_when_landscape_shifts() -> None:
+    """When arm h0 dominates early (r=1) and then stops improving (r=0),
+    discounting n_gamma on unpulled h1 restores h1's exploration bonus so it
+    is re-probed and takes over once h1 starts yielding r=1."""
+    sel = DiscountedUCBSelector(c=0.05, gamma=0.98)
+    rng = random.Random(0)
+    pool = H[:2]
+    state: SolverState = (0, 0)
+
+    # Phase 1: h0 always rewards 1.0, h1 rewards 0.0
+    for _ in range(80):
+        chosen = sel.select(pool, rng, state=state)
+        reward = 1.0 if chosen is H[0] else 0.0
+        sel.update(chosen, reward, state=state)
+
+    # Phase 2: landscape flips — h0 now yields 0.0, h1 yields 1.0
+    phase2_choices: list[str] = []
+    for _ in range(150):
+        chosen = sel.select(pool, rng, state=state)
+        phase2_choices.append(chosen.id)
+        reward = 1.0 if chosen is H[1] else 0.0
+        sel.update(chosen, reward, state=state)
+
+    # In the last 40 steps of Phase 2, h1 must dominate
+    late_h1 = sum(1 for cid in phase2_choices[-40:] if cid == H[1].id)
+    assert late_h1 >= 30, f"expected h1 to take over after shift, got {late_h1}/40"
+
+
+def test_discounted_ucb_preserves_raw_total_pulls_for_pruning() -> None:
+    sel = DiscountedUCBSelector(gamma=0.9, pool_limit=2, min_pulls_before_removal=20)
+    good = _dummy_heuristic("good", protected=False)
+    weak = _dummy_heuristic("weak", protected=False)
+    prot = _dummy_heuristic("prot", protected=True)
+    pool = [good, weak, prot]
+
+    for _ in range(25):
+        sel.update(good, 0.9, state=(0, 0))
+        sel.update(weak, 0.0, state=(0, 0))
+        sel.update(prot, 0.0, state=(0, 0))
+
+    # Although discounted n_gamma is bounded by 1/(1-gamma) = 10 < 20,
+    # raw total_pulls is 25 > 20, so weak is eligible and pruned.
+    assert sel.total_pulls(weak) == 25.0
+    assert sel.try_remove_weakest(pool) is weak
+
+
+def test_discounted_ucb_discounts_per_state_not_globally() -> None:
+    """Arms in an unvisited state must not be discounted by another state's activity."""
+    from src.selectors import _PRIOR_WEIGHT
+
+    sel = DiscountedUCBSelector(gamma=0.9)
+    sel.add_heuristic(H[0])
+    sel.add_heuristic(H[1])
+
+    state_a: SolverState = (0, 0)
+    state_b: SolverState = (1, 0)
+
+    # Pull exclusively in state_a 100 times.
+    for _ in range(100):
+        sel.update(H[0], 1.0, state=state_a)
+
+    # state_b was never visited: n_disc there must equal the initial prior weight,
+    # not ~_PRIOR_WEIGHT * 0.9^100 ≈ 0 (which global discounting would produce).
+    n_disc_b = sel._disc_n[(state_b, H[0].id)]
+    assert n_disc_b == pytest.approx(_PRIOR_WEIGHT), (
+        f"per-state design: state_b n_disc should be {_PRIOR_WEIGHT}, got {n_disc_b}"
+    )
+
+
+def test_discounted_ucb_respects_initial_q_map_prior() -> None:
+    sel = DiscountedUCBSelector(
+        c=0.0, gamma=0.995, initial_q_map={H[0].id: 0.1, H[1].id: 0.9}
+    )
+    rng = random.Random(0)
+    pool = H[:2]
+    state: SolverState = (0, 0)
+
+    # One forced-exploration pull each with identical 0.0 reward
+    sel.update(H[0], 0.0, state=state)
+    sel.update(H[1], 0.0, state=state)
+
+    assert sel.select(pool, rng, state=state) is H[1]

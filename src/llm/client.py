@@ -29,10 +29,17 @@ import os
 import time
 from dataclasses import dataclass
 from pathlib import Path
-
-import httpx
+from typing import Any
 
 from src.llm.filelock import append_line
+
+httpx: Any
+try:
+    import httpx as _httpx_mod
+
+    httpx = _httpx_mod
+except ImportError:  # pragma: no cover
+    httpx = None
 
 LLM_BACKEND: str = os.environ.get("LLM_BACKEND", "ollama")
 

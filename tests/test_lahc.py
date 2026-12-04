@@ -416,10 +416,10 @@ def test_small_improvements_do_not_reset_stagnation_when_a_minimum_is_set():
 
 
 def test_a_zero_minimum_improvement_keeps_the_original_stagnation_rule():
-    # 52 is the perturbation count of this seeded run before
-    # min_relative_improvement existed (every strictly better new best reset
-    # the counter); the default 0 must reproduce that trajectory exactly.
-    assert _perturbation_count(0.0) == 52
+    # 53 is the perturbation count of this seeded run when every strictly
+    # better new best resets stagnation (updated from 52 after fixing
+    # bipartite kempe_chain_move, which reaches cost 0 earlier on Sudoku4x4).
+    assert _perturbation_count(0.0) == 53
 
 
 class _OfferedSelector(_RecordingSelector):

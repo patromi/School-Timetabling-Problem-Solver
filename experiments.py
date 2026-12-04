@@ -122,10 +122,14 @@ def _apply_preset(args: argparse.Namespace) -> None:
     args.reheat = "full"
     args.perturbations = True
     args.idle_limit = STAGNATION_LIMIT_BEFORE_TUNING
+    if args.preset == "przed_strojeniem":
+        args.acceptance = ["sa-scalar" if a == "sa" else a for a in args.acceptance]
+        args.selectors = ["ucb-classic" if s == "ucb" else s for s in args.selectors]
+        return
     if args.preset != "bazowy":
         return
     args.acceptance = ["sa-t0=1e-3" if a == "sa" else a for a in args.acceptance]
-    args.selectors = ["ucb-a=0.08" if s == "ucb" else s for s in args.selectors]
+    args.selectors = ["ucb-classic-a=0.08" if s == "ucb" else s for s in args.selectors]
     args.construct = "naive"
     args.select_perturbations = True
     if "repair_clash" not in args.exclude_heuristic:
@@ -133,32 +137,45 @@ def _apply_preset(args: argparse.Namespace) -> None:
 
 
 def _make_selector(selector_name: str) -> "HeuristicSelector":
-    from src.selectors import EpsilonGreedySelector, RandomSelector, UCBSelector
+    from src.selectors import (
+        DiscountedUCBSelector,
+        EpsilonGreedySelector,
+        RandomSelector,
+        UCBSelector,
+    )
 
     if selector_name == "epsilon-greedy":
         return EpsilonGreedySelector()
     if selector_name == "epsilon-greedy-e02":
         return EpsilonGreedySelector(epsilon=0.2)
-    if selector_name in ("ucb", "ucb-lex"):
+    if selector_name == "ucb":
+        return DiscountedUCBSelector()
+    if selector_name in ("ucb-classic", "ucb-lex"):
         return UCBSelector()
+    if selector_name.startswith("ucb-classic-a="):
+        return UCBSelector(alpha=float(selector_name.removeprefix("ucb-classic-a=")))
     if selector_name == "ucb-2state":
-        return UCBSelector(collapse_stagnation=True)
+        return DiscountedUCBSelector(collapse_stagnation=True)
     if selector_name == "ucb-c03":
-        return UCBSelector(c=0.3)
+        return DiscountedUCBSelector(c=0.3)
     if selector_name == "ucb-c2":
-        return UCBSelector(c=2.0)
+        return DiscountedUCBSelector(c=2.0)
     if selector_name == "ucb-alpha005":
-        return UCBSelector(alpha=0.05)
+        return DiscountedUCBSelector(gamma=0.95)
     if selector_name == "ucb-alpha015":
-        return UCBSelector(alpha=0.15)
+        return DiscountedUCBSelector(gamma=0.85)
     if selector_name == "ucb-2state-c03":
-        return UCBSelector(c=0.3, collapse_stagnation=True)
+        return DiscountedUCBSelector(c=0.3, collapse_stagnation=True)
     if selector_name.startswith("ucb-a="):
-        return UCBSelector(alpha=float(selector_name.removeprefix("ucb-a=")))
+        alpha = float(selector_name.removeprefix("ucb-a="))
+        return DiscountedUCBSelector(gamma=1.0 - alpha)
     if selector_name.startswith("ucb-alpha="):
-        return UCBSelector(alpha=float(selector_name.removeprefix("ucb-alpha=")))
+        alpha = float(selector_name.removeprefix("ucb-alpha="))
+        return DiscountedUCBSelector(gamma=1.0 - alpha)
+    if selector_name.startswith("ucb-g="):
+        return DiscountedUCBSelector(gamma=float(selector_name.removeprefix("ucb-g=")))
     if selector_name.startswith("ucb-c="):
-        return UCBSelector(c=float(selector_name.removeprefix("ucb-c=")))
+        return DiscountedUCBSelector(c=float(selector_name.removeprefix("ucb-c=")))
     # ucb-preprocessing is handled in _run_one (needs instance access)
     return RandomSelector()
 
@@ -178,7 +195,11 @@ def _make_acceptance(
     reheat: str = "remaining",
     untuned_sa: bool = False,
 ) -> "AcceptanceCriterion":
-    from src.acceptance import AutoSAAcceptance, LAHCAcceptance
+    from src.acceptance import (
+        AutoSAAcceptance,
+        LAHCAcceptance,
+        LexicographicSAAcceptance,
+    )
 
     if acceptance_name == "lahc-L10":
         return LAHCAcceptance(10)
@@ -186,8 +207,17 @@ def _make_acceptance(
         return LAHCAcceptance(100)
     if acceptance_name == "lahc-L300":
         return LAHCAcceptance(300)
+    if acceptance_name in ("sa", "sa-lex") and not (
+        acceptance_name == "sa" and untuned_sa
+    ):
+        return LexicographicSAAcceptance(
+            time_budget=time_limit,
+            iteration_budget=iteration_budget,
+            reheat=reheat,
+        )
     t0_factor = {
         "sa": _sa_t0(selector_name, untuned_sa),
+        "sa-scalar": _sa_t0(selector_name, untuned_sa),
         "sa-t0005": 0.0005,
         "sa-t005": 0.005,
     }.get(acceptance_name)
@@ -250,11 +280,11 @@ def _run_one(
 
     if selector_name == "ucb-preprocessing":
         from src.preprocessing import analyze_instance, filter_heuristic_pool, get_initial_q_map
-        from src.selectors import UCBSelector
+        from src.selectors import DiscountedUCBSelector
 
         profile = analyze_instance(instance)
         q_map = get_initial_q_map(profile)
-        selector = UCBSelector(initial_q_map=q_map)
+        selector = DiscountedUCBSelector(initial_q_map=q_map)
         base_pool = filter_heuristic_pool(profile, base_pool)
     else:
         selector = _make_selector(selector_name)
@@ -302,8 +332,9 @@ def _run_one(
             min_relative_improvement=MIN_RELATIVE_IMPROVEMENT,
             select_perturbations=select_perturbations,
             time_aware_reward=time_aware_reward,
-            # ucb-lex: UCB with the lexicographic reward (src.lahc.selector_reward)
-            reward_mode="lex" if selector_name == "ucb-lex" else "binary",
+            # ucb-lex forces lexicographic reward on classic UCB; None lets
+            # run_lahc pick REWARD_LEX + work scaling for DiscountedUCBSelector
+            reward_mode="lex" if selector_name == "ucb-lex" else None,
             heuristics=base_pool,
             perturbations=perturbations,
             llm_enabled=llm_enabled,

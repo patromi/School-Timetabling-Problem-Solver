@@ -88,7 +88,7 @@ def _build_heuristic(code: str, h_id: str, source: str = "llm_fresh") -> Heurist
         name=f"LLM-generated: {h_id}",
         protected=False,
         apply=apply_fn,
-        incremental_safe=False,
+        incremental_safe=True,
         source=source,
     )
 
