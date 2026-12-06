@@ -101,6 +101,7 @@ def _parse_json_list(text: str) -> list[Any]:
 # Variant 1 — JSON moves
 # ---------------------------------------------------------------------------
 
+
 def _apply_json_moves(
     solution: Solution, instance: Instance, rng: random.Random
 ) -> Solution:
@@ -157,7 +158,9 @@ def _apply_json_moves(
             continue
         if new_time not in valid_slots_by_ref[event_ref]:
             continue
-        events[idx_by_ref[event_ref]] = replace(events[idx_by_ref[event_ref]], time_ref=new_time)
+        events[idx_by_ref[event_ref]] = replace(
+            events[idx_by_ref[event_ref]], time_ref=new_time
+        )
         applied += 1
 
     if applied == 0:
@@ -169,6 +172,7 @@ def _apply_json_moves(
 # Variant 2 — Event filter + best-slot search
 # ---------------------------------------------------------------------------
 
+
 def _apply_filter(
     solution: Solution, instance: Instance, rng: random.Random
 ) -> Solution:
@@ -179,7 +183,9 @@ def _apply_filter(
     if not indices:
         raise ValueError("no violated events — nothing to repair")
 
-    violated_refs = [solution.events[i].event_ref for i in indices[:_MAX_EVENTS_IN_PROMPT]]
+    violated_refs = [
+        solution.events[i].event_ref for i in indices[:_MAX_EVENTS_IN_PROMPT]
+    ]
     constraint_costs = evaluator.constraint_costs()
     violations_text = _format_violations(instance, constraint_costs)
 
@@ -235,6 +241,7 @@ def _apply_filter(
 # ---------------------------------------------------------------------------
 
 _MOVE_PATTERN = re.compile(r"MOVE:\s*(\{[^}]+\})")
+
 
 def _apply_chain(
     solution: Solution, instance: Instance, rng: random.Random, n_moves: int = 5
@@ -296,7 +303,9 @@ def _apply_chain(
             continue
 
     if not moves:
-        raise ValueError(f"LLM returned no parseable MOVE lines: {resp.content[:300]!r}")
+        raise ValueError(
+            f"LLM returned no parseable MOVE lines: {resp.content[:300]!r}"
+        )
 
     valid_slots_by_ref = {e["event_ref"]: set(e["valid_slots"]) for e in violated}
     events = list(solution.events)
@@ -313,7 +322,9 @@ def _apply_chain(
             continue
         if new_time not in valid_slots_by_ref[event_ref]:
             continue
-        events[idx_by_ref[event_ref]] = replace(events[idx_by_ref[event_ref]], time_ref=new_time)
+        events[idx_by_ref[event_ref]] = replace(
+            events[idx_by_ref[event_ref]], time_ref=new_time
+        )
         applied += 1
 
     if applied == 0:

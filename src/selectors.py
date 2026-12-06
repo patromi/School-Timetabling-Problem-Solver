@@ -80,6 +80,22 @@ class EpsilonGreedySelector:
         self.initial_q_map = dict(initial_q_map) if initial_q_map is not None else {}
         self._q_values: dict[str, float] = {}
 
+    def add_heuristic(
+        self, heuristic: Heuristic, initial_q: float | None = None
+    ) -> None:
+        """Register a heuristic that enters the pool mid-run (LLM, Etap 7)
+        with the same optimistic Q as UCBSelector, so a new heuristic is
+        tried before the greedy choice settles back on the old best; without
+        it the heuristic would start at Q = 0 and, at a small epsilon, be
+        picked almost never."""
+        if heuristic.id in self._q_values:
+            return
+        self._q_values[heuristic.id] = (
+            initial_q
+            if initial_q is not None
+            else self.initial_q_map.get(heuristic.id, _OPTIMISTIC_Q)
+        )
+
     def snapshot(self) -> dict[str, Any]:
         """Parameters and the current Q of every heuristic, for the run log."""
         return {

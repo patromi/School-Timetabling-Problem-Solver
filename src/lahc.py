@@ -13,6 +13,7 @@ from src.incremental import (
     StructuralChangeError,
     Transaction,
 )
+from src.llm.guard import GuardedApply, LLMHeuristicFailure
 from src.llm.pool import (
     DEFAULT_N_CANDIDATES,
     LLM_COOLDOWN_ITERATIONS,
@@ -75,6 +76,7 @@ def selector_reward(
         return 1.0 + bonus
     return _SOFT_ONLY_REWARD + bonus
 
+
 # LLM fires after this many idle_limit multiples without a new best.
 _LLM_TRIGGER_MULTIPLIER = 3
 
@@ -106,6 +108,10 @@ class RunStats:
     last_improvement_elapsed_s: float | None = None
     small_perturbations: int = 0
     large_perturbations: int = 0
+    # failed calls of guarded LLM heuristics (crash, timeout, broken
+    # result; see src.llm.guard) and heuristics removed after too many
+    llm_runtime_errors: int = 0
+    llm_heuristics_dropped: int = 0
 
 
 @dataclass
@@ -170,7 +176,8 @@ def _run_llm_trigger(
     seed: int | None,
     trigger_idx: int,
 ) -> tuple[list[Heuristic], int, int]:
-    """Fire the LLM generator and return (new_heuristics, updated_last_step, updated_trigger_idx)."""
+    """Fire the LLM generator; return (new_heuristics, updated_last_step,
+    updated_trigger_idx)."""
     c_costs = (
         evaluator.constraint_costs()
         if evaluator is not None
@@ -178,13 +185,11 @@ def _run_llm_trigger(
     )
     infeas = current_cost // INFEASIBILITY_WEIGHT
     obj = current_cost % INFEASIBILITY_WEIGHT
-    ucb_sel = selector if isinstance(selector, UCBSelector) else None
-
     return maybe_generate(
         instance=instance,
         solution=current,
         pool=pool,
-        selector=ucb_sel,
+        selector=selector,
         constraint_costs=c_costs,
         infeasibility=infeas,
         objective=obj,
@@ -590,8 +595,14 @@ def run_lahc(  # noqa: C901 — solver loop; complexity is inherent to the algor
             if llm_operators:
                 prev_best = best_cost
                 current, current_cost, best, best_cost = _run_llm_operators(
-                    llm_operators, instance, current, current_cost,
-                    best, best_cost, evaluator, rng,
+                    llm_operators,
+                    instance,
+                    current,
+                    current_cost,
+                    best,
+                    best_cost,
+                    evaluator,
+                    rng,
                 )
                 if best_cost < prev_best:
                     stagnant_iterations = 0
@@ -612,11 +623,24 @@ def run_lahc(  # noqa: C901 — solver loop; complexity is inherent to the algor
                 )
             else:
                 candidate = heuristic.apply(current, instance, rng)
-        except ValueError:
+        except ValueError as exc:
             selector.update(heuristic, 0.0, state=solver_state)
             stagnant_iterations += 1
             _llm_stagnant += 1
             move_failed = True
+            if isinstance(exc, LLMHeuristicFailure):
+                run_stats.llm_runtime_errors += 1
+                guarded = heuristic.apply
+                if isinstance(guarded, GuardedApply) and guarded.disabled:
+                    run_stats.llm_heuristics_dropped += 1
+                    if heuristic in pool:
+                        pool.remove(heuristic)
+                    if heuristic in selectable:
+                        selectable.remove(heuristic)
+                    if logger is not None:
+                        logger.log_llm_pool_drop(
+                            step=step, h_id=heuristic.id, error=guarded.last_error
+                        )
 
         if not move_failed:
             candidate_cost, transaction = _score_candidate(

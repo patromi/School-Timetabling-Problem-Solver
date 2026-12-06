@@ -129,6 +129,10 @@ class SolveLogger:
             trigger_idx=trigger_idx,
         )
 
+    def log_llm_pool_drop(self, *, step: int, h_id: str, error: str) -> None:
+        """Record an LLM heuristic removed after repeated failures (src.llm.guard)."""
+        self._emit("llm_pool_drop", step=step, h_id=h_id, error=error)
+
     def log_perturbation_outcome(self, **fields: object) -> None:
         """Record what a perturbation led to (logged at the next perturbation
         or at the end of the run)."""

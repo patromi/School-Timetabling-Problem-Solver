@@ -21,6 +21,7 @@ EXP-L1 — static pool vs LLM pool mode:
 
 import argparse
 import csv
+import json
 import os
 import random
 import sys
@@ -28,7 +29,7 @@ import time
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from dataclasses import dataclass, fields
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from src.acceptance import AcceptanceCriterion
@@ -106,6 +107,11 @@ class RunResult:
     llm_s: float = 0.0
     # direct LLM operator variant: none / 1 / 2 / 3 / all
     llm_op: str = "none"
+    # LLM requests without an answer; failed calls of LLM heuristics in the
+    # solver loop and heuristics removed for them (src.llm.guard)
+    llm_call_failures: int = 0
+    llm_runtime_errors: int = 0
+    llm_dropped: int = 0
 
 
 def _apply_preset(args: argparse.Namespace) -> None:
@@ -161,6 +167,22 @@ def _make_selector(selector_name: str) -> "HeuristicSelector":
         return UCBSelector(c=float(selector_name.removeprefix("ucb-c=")))
     # ucb-preprocessing is handled in _run_one (needs instance access)
     return RandomSelector()
+
+
+def _tuned_selector(name: str, cfg: dict[str, Any]) -> "HeuristicSelector":
+    """Selector with the parameters of a tuning result (best_config.json of
+    scripts/tune_selector.py, see --tuned), built as in that script."""
+    from src.selectors import EpsilonGreedySelector, RandomSelector, UCBSelector
+
+    if name == "random":
+        return RandomSelector()
+    if name == "epsilon-greedy":
+        return EpsilonGreedySelector(epsilon=cfg["epsilon"], alpha=cfg["eps_alpha"])
+    if name in ("ucb", "ucb-lex"):
+        return UCBSelector(
+            c=cfg["c"], alpha=cfg["alpha"], collapse_stagnation=cfg["states"] == 2
+        )
+    raise ValueError(f"--tuned nie obsługuje selektora {name!r}")
 
 
 def _sa_t0(selector_name: str, untuned: bool = False) -> float:
@@ -222,11 +244,18 @@ def _run_one(
     reheat: str = "remaining",
     untuned_sa: bool = False,
     llm_op: str = "none",
+    tuned: dict[str, Any] | None = None,
 ) -> RunResult:
     """Run one solver configuration. Imports inside so ProcessPoolExecutor
-    can spawn cleanly without pickling the module-level state."""
+    can spawn cleanly without pickling the module-level state.
+
+    `tuned` (the selector's entry of a tuning result, --tuned) overrides the
+    selector parameters, SA T0 and final temperature, idle limit, reward,
+    best bonus and perturbations with the tuned values."""
     import json
     from pathlib import Path as _Path
+
+    import src.lahc as lahc_module
 
     from src.construct import build_greedy, build_initial
     from src.cost import cost_by_constraint_type
@@ -256,12 +285,36 @@ def _run_one(
         q_map = get_initial_q_map(profile)
         selector = UCBSelector(initial_q_map=q_map)
         base_pool = filter_heuristic_pool(profile, base_pool)
+    elif tuned is not None:
+        selector = _tuned_selector(selector_name, tuned)
     else:
         selector = _make_selector(selector_name)
 
-    acceptance = _make_acceptance(
-        acceptance_name, time_limit, iteration_budget, selector_name, reheat, untuned_sa
-    )
+    reward_mode = "lex" if selector_name == "ucb-lex" else "binary"
+    if tuned is not None:
+        from src.acceptance import AutoSAAcceptance
+
+        acceptance: AcceptanceCriterion = AutoSAAcceptance(
+            t0_factor=tuned["t0"],
+            t_end=tuned["t_end"],
+            time_budget=time_limit,
+            iteration_budget=iteration_budget,
+            reheat="remaining",
+        )
+        idle_limit = int(tuned["idle"])
+        reward_mode = tuned["reward"]
+        perturbations = bool(tuned["perturb"])
+        # a module constant; one worker process runs one run at a time
+        lahc_module._BEST_BONUS = float(tuned["bonus"])
+    else:
+        acceptance = _make_acceptance(
+            acceptance_name,
+            time_limit,
+            iteration_budget,
+            selector_name,
+            reheat,
+            untuned_sa,
+        )
 
     llm_enabled = llm_variant != "none"
     llm_stats = GenerationStats() if llm_enabled else None
@@ -303,7 +356,7 @@ def _run_one(
             select_perturbations=select_perturbations,
             time_aware_reward=time_aware_reward,
             # ucb-lex: UCB with the lexicographic reward (src.lahc.selector_reward)
-            reward_mode="lex" if selector_name == "ucb-lex" else "binary",
+            reward_mode=reward_mode,
             heuristics=base_pool,
             perturbations=perturbations,
             llm_enabled=llm_enabled,
@@ -327,6 +380,7 @@ def _run_one(
     llm_candidates_gen = llm_stats.candidates_generated if llm_stats else 0
     llm_accepted = llm_stats.accepted if llm_stats else 0
     llm_failed_at_step = llm_stats.failed_at_step() if llm_stats else [0, 0, 0, 0]
+    llm_call_failures = llm_stats.llm_call_failures if llm_stats else 0
 
     if logger is not None and log_path is not None:
         with _Path(log_path).open("a", encoding="utf-8") as f:
@@ -353,6 +407,10 @@ def _run_one(
                         "llm_failed_step2": llm_failed_at_step[1],
                         "llm_failed_step3": llm_failed_at_step[2],
                         "llm_failed_step4": llm_failed_at_step[3],
+                        "llm_call_failures": llm_call_failures,
+                        "llm_runtime_errors": run_stats.llm_runtime_errors,
+                        "llm_dropped": run_stats.llm_heuristics_dropped,
+                        "tuned": tuned,
                         "infeasibility_before": inf0,
                         "objective_before": obj0,
                         "infeasibility_after": inf1,
@@ -387,6 +445,9 @@ def _run_one(
         llm_accepted=llm_accepted,
         llm_s=round(run_stats.llm_s, 1),
         llm_op=llm_op,
+        llm_call_failures=llm_call_failures,
+        llm_runtime_errors=run_stats.llm_runtime_errors,
+        llm_dropped=run_stats.llm_heuristics_dropped,
     )
 
 
@@ -624,14 +685,52 @@ def main() -> None:
             "all=all three in sequence (default: none)"
         ),
     )
+    parser.add_argument(
+        "--tuned",
+        type=Path,
+        default=None,
+        metavar="JSON",
+        help=(
+            "parametry selektorów, SA (T0, t_end), idle, nagrody i premii z wyniku "
+            "strojenia, np. data/results/tuning_v4/best_config.json; nadpisuje "
+            "--acceptance, --idle-limit i --perturbations"
+        ),
+    )
+    parser.add_argument(
+        "--llm-dir",
+        type=Path,
+        default=None,
+        help=(
+            "katalog na kod heurystyk LLM, pliki replay i cache odpowiedzi tego "
+            "eksperymentu (domyślnie <output bez .csv>_llm); dzięki niemu nowy "
+            "eksperyment nie odtwarza heurystyk ze starego"
+        ),
+    )
     args = parser.parse_args()
     _apply_preset(args)
+
+    tuned_configs: dict[str, dict[str, Any]] = {}
+    if args.tuned is not None:
+        tuned_configs = json.loads(args.tuned.read_text(encoding="utf-8"))
+        missing = [s for s in args.selectors if s not in tuned_configs]
+        if missing:
+            sys.exit(f"--tuned: brak konfiguracji dla selektorów {missing} w {args.tuned}")
+        if args.acceptance != ["sa"]:
+            sys.exit("--tuned ustala kryterium akceptacji (SA); nie podawaj --acceptance")
+        print(f"Konfiguracja ze strojenia: {args.tuned}")
+        for s in args.selectors:
+            print(f"  {s}: {tuned_configs[s]}")
 
     llm_variants: list[str] = args.llm_variants
     has_llm = any(v != "none" for v in llm_variants)
 
     if has_llm:
         _lfs_pull(verbose=True)
+        llm_dir = args.llm_dir or args.output.with_name(args.output.stem + "_llm")
+        llm_dir.mkdir(parents=True, exist_ok=True)
+        # inherited by the worker processes; read by src.llm.pool/replay/client
+        os.environ["LLM_DATA_DIR"] = str(llm_dir.resolve())
+        print(f"Pliki LLM (kod, replay, cache): {llm_dir}")
     if (
         has_llm
         and args.workers > 1
@@ -709,6 +808,7 @@ def main() -> None:
                 args.reheat,
                 args.untuned_sa,
                 llm_op,
+                tuned_configs.get(sel),
             ): (inst, sel, acc, seed, llm, llm_op)
             for inst, sel, acc, seed, llm, llm_op in jobs
         }
