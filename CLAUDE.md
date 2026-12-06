@@ -139,6 +139,22 @@ Pracuj etapami. Przed rozpoczęciem etapu przedstaw krótki plan plików i inter
 > się tylko podział jednego zdarzenia w konstruktorze). Po każdej zmianie ewaluatora uruchom skrypt
 > weryfikacji — test jednostkowy nie zastąpi porównania z HSEval na prawdziwych instancjach.
 
+> **Uszczelnienie pipeline'u LLM (06.12.2026, issue #97).** Kod od LLM-a działa w jednej przestrzeni
+> nazw (`sandbox.exec_namespace`) w kroku 2, kroku 4 i w pętli. Krok 2/3 to 5 wywołań w podprocesie
+> z pełną kontrolą struktury (`sandbox.structure_error`: te same `event_ref`/`duration`/zasoby, legalne
+> starty, nietknięte wejście i instancja). Krok 4 odrzuca heurystyki, które nic nie zmieniają. Każda
+> heurystyka LLM w puli jest owinięta w `src/llm/guard.py` (kopia wejścia, dowolny wyjątek albo zły wynik
+> → nieudany ruch, limit czasu przez SIGALRM, usunięcie po 3 błędach; liczniki `llm_runtime_errors`,
+> `llm_dropped`). Kod LLM może zmieniać **tylko czasy**. Funkcje `event_resource_ids`/`time_slots`
+> (`src/llm/helpers.py`) dają pełne zasoby zdarzenia; bez nich DeepSeek-R1 szukał kolizji w samym
+> `SolutionEvent.resources` (puste przy zasobach przypisanych z góry) i nic nie przesuwał.
+> `experiments.py --tuned data/results/tuning_v4/best_config.json` uruchamia konfigurację ze strojenia;
+> pliki LLM (kod, replay, cache) idą do `--llm-dir` (domyślnie `<output>_llm/`), żeby nowy eksperyment
+> nie odtwarzał heurystyk ze starego. Audyt dowolnego korpusu: `scripts/audit_llm_corpus.py`.
+> Nowa heurystyka w UCB (`add_heuristic`) startuje z Q równym najlepszemu Q wypróbowanych heurystyk
+> w danym stanie (stałe 0.5 przy dostrojonym alpha = 0.00157 dało dwóm bezużytecznym heurystykom R1
+> 54% pozostałego budżetu); wymuszona eksploracja (n = 0) nadal wybiera ją najpierw.
+
 Obecnie zaimplementowany pipeline to construct + Late Acceptance Hill Climbing (LAHC), czyli **etap
 przejściowy sprzed powyższej specyfikacji** — nie ma jeszcze selektora RL (Etap 6) ani generatora LLM
 (Etap 7); akceptacja kandydatów działa wg reguły LAHC (Burke & Bykov), nie symulowanego wyżarzania z

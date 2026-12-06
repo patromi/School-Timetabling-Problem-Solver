@@ -47,18 +47,38 @@ def apply(solution: Solution, instance: Instance, rng: random.Random) -> Solutio
 ```
 Rules:
 - Never modify solution in-place. Use dataclasses.replace() to build new objects.
-- Return a Solution with the EXACT same set of event_ref values as the input.
+- Change ONLY time_ref. Keep every SolutionEvent's event_ref, duration and
+  resources exactly as they are; do not add, remove or split events (the
+  order of solution.events may change).
+- Every new time_ref must be one of valid_start_time_ids(instance, duration).
+  Events whose time_ref is None have a time fixed by the instance — leave them.
 - Raise ValueError if the move cannot be applied (e.g. no eligible events).
-- Allowed imports: math, random, collections, itertools, dataclasses, typing
-- Forbidden: os, sys, subprocess, socket, open, eval, exec, __import__
+- Allowed imports: math, random, collections, itertools, functools,
+  dataclasses, typing, and `from src.model import ...`
+- Forbidden: os, sys, subprocess, socket, open, eval, exec, __import__,
+  attributes starting with "__", bare `except:`.
+- Must run fast (well under a second); it is called thousands of times.
 - You may call valid_start_time_ids(instance, duration) → list[str] to get
   the list of legal start time ids for an event of the given duration.
 - You may call dataclasses.replace(obj, field=value) to copy with changes.
+- Resources: SolutionEvent.resources holds ONLY solver-assigned resources;
+  most resources (teachers, classes) are preassigned on the instance event.
+  For clash checks use event_resource_ids(instance, solution_event) → list[str]
+  (all resources of the event).
+- Time: events last `duration` consecutive slots. time_slots(instance,
+  solution_event) → list[int] gives the slot indices it occupies (also for
+  events with a fixed time); time_index(instance, time_ref) → int gives the
+  index of a start time. Two events clash when they share a resource and
+  their slot lists overlap.
+- Do not modify `instance` or anything reachable from it.
 
 ## Output format
 Return ONLY the Python code — no markdown, no explanation.
-Top-level imports from the allowed list (math, random, collections, itertools,
-dataclasses) are fine and will be executed correctly.\
+Top-level imports from the allowed list are fine. math, random, collections,
+itertools, dataclasses, valid_start_time_ids, event_resource_ids, time_slots,
+time_index and the model classes
+(Solution, SolutionEvent, SolutionEventResource, Instance, Event) are already
+available without importing.\
 """
 
 
@@ -166,9 +186,7 @@ def build(diagnostic: Diagnostic, variant: str = VARIANT_A) -> list[dict[str, st
     Returns:
         [{"role": "system", "content": ...}, {"role": "user", "content": ...}]
     """
-    feasibility_label = (
-        "INFEASIBLE" if diagnostic.infeasibility > 0 else "feasible"
-    )
+    feasibility_label = "INFEASIBLE" if diagnostic.infeasibility > 0 else "feasible"
 
     user_parts: list[str] = [
         "## Current solver state",

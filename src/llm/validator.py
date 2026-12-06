@@ -1,34 +1,40 @@
 """4-step validation pipeline for LLM-generated heuristic code.
 
 Step 1 — static analysis   (sandbox.static_check)
-Step 2 — subprocess isolation (sandbox.subprocess_run)
-Step 3 — semantic check    (same event_refs, correct Solution structure)
-Step 4 — effectiveness     (M random runs; candidate must not be worse than
-                            move_random on average — an anti-harm gate, not
-                            a quality gate; UCB handles quality over time)
+Step 2 — subprocess isolation: apply() runs SUBPROCESS_RUNS times in a
+         child process with a hard timeout; any crash, timeout or result
+         that is not a Solution fails here
+Step 3 — semantic check, in the same child process: every result has the
+         input's events (same event_ref, duration and resources, in any
+         order), every time is a legal start, and the input is unmodified
+         (sandbox.structure_error, sandbox.run_checked)
+Step 4 — effectiveness: _EFFECTIVENESS_RUNS calls through the solver-loop
+         guard (guard.GuardedApply, so with its time limit). The heuristic
+         must change the solution at least once — code that always raises
+         ValueError or returns its input would otherwise pass every gate —
+         and must not be worse than move_random on average by more than 5%.
+         This is an anti-harm gate, not a quality gate: in a local optimum
+         almost every useful move worsens the cost, so "must improve the
+         input" would reject nearly everything; the selector judges quality
+         over time.
 
-A ValidationResult is returned for every candidate so the caller can log the
-acceptance rate at each step, as required by E7-T6.
+Every candidate gets a ValidationResult, so the caller can log the
+acceptance rate at each step, as required by E7-T6. A heuristic that
+passes is returned already wrapped in the guard.
 """
 
-import collections as _collections
-import dataclasses as _dataclasses
-import itertools
-import math
 import random
-from collections import Counter, defaultdict
 from dataclasses import dataclass
-from typing import Any
 
 from src.cost import evaluate_cost
-from src.evaluator_ref import valid_start_time_ids
 from src.heuristics import Heuristic
 from src.llm import sandbox
-from src.llm.sandbox import _make_restricted_import
-from src.model import Instance, Solution, SolutionEvent, SolutionEventResource
+from src.llm.guard import GuardedApply, LLMHeuristicFailure, guard
+from src.model import Instance, Solution
 
 _EFFECTIVENESS_RUNS = 30
 _EFFECTIVENESS_BASELINE_ID = "move_random"
+_EFFECTIVENESS_TOLERANCE = 1.05
 
 
 @dataclass
@@ -41,48 +47,10 @@ class ValidationResult:
     code: str
 
 
-_SAFE_BUILTINS: dict[str, object] = {
-    "__import__": _make_restricted_import(),
-    "len": len, "range": range, "enumerate": enumerate, "zip": zip,
-    "list": list, "tuple": tuple, "dict": dict, "set": set,
-    "frozenset": frozenset, "max": max, "min": min, "sum": sum,
-    "abs": abs, "sorted": sorted, "reversed": reversed, "filter": filter,
-    "map": map, "any": any, "all": all, "isinstance": isinstance,
-    "hasattr": hasattr, "getattr": getattr, "type": type,
-    "bool": bool, "int": int, "float": float, "str": str, "repr": repr,
-    "print": print, "ValueError": ValueError, "TypeError": TypeError,
-    "IndexError": IndexError, "KeyError": KeyError,
-    "StopIteration": StopIteration,
-    "True": True, "False": False, "None": None,
-}
-
-
 def _build_heuristic(code: str, h_id: str, source: str = "llm_fresh") -> Heuristic:
-    """Compile validated code into a Heuristic object.
-
-    Injects the same globals the subprocess sandbox exposes so that helpers
-    like valid_start_time_ids and dataclasses work both in the effectiveness
-    check (step 4) and in the live solver loop.  __builtins__ is restricted
-    to the same safe set as the subprocess, closing the gap between the two
-    execution environments.
-    """
-    ns: dict[str, Any] = {
-        "__builtins__": _SAFE_BUILTINS,
-        "math": math,
-        "dataclasses": _dataclasses,
-        "collections": _collections,
-        "itertools": itertools,
-        "defaultdict": defaultdict,
-        "Counter": Counter,
-        "valid_start_time_ids": valid_start_time_ids,
-        "Solution": Solution,
-        "SolutionEvent": SolutionEvent,
-        "SolutionEventResource": SolutionEventResource,
-        "Instance": Instance,
-    }
-    exec(compile(code, f"<llm:{h_id}>", "exec"), ns)
-    apply_fn = ns["apply"]
-
+    """Compile code into an (unguarded) Heuristic, in the same namespace the
+    subprocess sandbox uses (sandbox.exec_namespace)."""
+    apply_fn = sandbox.compile_apply(code, f"<llm:{h_id}>")
     return Heuristic(
         id=h_id,
         name=f"LLM-generated: {h_id}",
@@ -93,38 +61,37 @@ def _build_heuristic(code: str, h_id: str, source: str = "llm_fresh") -> Heurist
     )
 
 
-def _baseline_cost(
-    instance: Instance,
-    solution: Solution,
-    baseline_heuristic: Heuristic,
-    n_runs: int,
-    rng: random.Random,
-) -> float:
-    total = 0.0
-    for _ in range(n_runs):
-        try:
-            candidate = baseline_heuristic.apply(solution, instance, rng)
-            total += evaluate_cost(instance, candidate).as_scalar()
-        except ValueError:
-            total += evaluate_cost(instance, solution).as_scalar()
-    return total / n_runs
-
-
-def _candidate_cost(
+def _mean_cost(
     instance: Instance,
     solution: Solution,
     heuristic: Heuristic,
     n_runs: int,
     rng: random.Random,
-) -> float:
+) -> tuple[float, int]:
+    """Mean cost of the heuristic's results (the input's cost when it raises
+    ValueError) and how many results differ from the input."""
+    base_cost = evaluate_cost(instance, solution).as_scalar()
+    base_key = sorted((se.event_ref, se.time_ref or "") for se in solution.events)
     total = 0.0
+    changed = 0
     for _ in range(n_runs):
         try:
             candidate = heuristic.apply(solution, instance, rng)
-            total += evaluate_cost(instance, candidate).as_scalar()
+        except LLMHeuristicFailure:
+            raise
         except ValueError:
-            total += evaluate_cost(instance, solution).as_scalar()
-    return total / n_runs
+            total += base_cost
+            continue
+        total += evaluate_cost(instance, candidate).as_scalar()
+        key = sorted((se.event_ref, se.time_ref or "") for se in candidate.events)
+        changed += key != base_key
+    return total / n_runs, changed
+
+
+def _fail(step: int, error: str, code: str) -> tuple[ValidationResult, None]:
+    return ValidationResult(
+        passed=False, step_failed=step, error=error, code=code
+    ), None
 
 
 def validate(
@@ -146,76 +113,52 @@ def validate(
             "llm_replay").
 
     Returns:
-        (ValidationResult, Heuristic) if all steps pass, else (result, None).
+        (ValidationResult, guarded Heuristic) if all steps pass, else
+        (result, None).
     """
-    # Step 1 — static analysis
     static = sandbox.static_check(code)
     if not static["ok"]:
-        return ValidationResult(
-            passed=False, step_failed=1, error=static["error"], code=code
-        ), None
+        return _fail(1, static["error"], code)
 
-    # Step 2 — subprocess isolation
     sub = sandbox.subprocess_run(code, instance, solution, seed=seed)
     if not sub["ok"]:
-        return ValidationResult(
-            passed=False, step_failed=2, error=sub["error"], code=code
-        ), None
+        return _fail(int(sub.get("step") or 2), str(sub["error"]), code)
 
-    # Step 3 — semantic check: same event_refs, correct types
-    expected_refs = sorted(e.event_ref for e in solution.events)
-    returned_refs = sorted(sub.get("event_refs") or [])
-    if expected_refs != returned_refs:
-        return ValidationResult(
-            passed=False,
-            step_failed=3,
-            error=(
-                f"event_refs mismatch: expected {len(expected_refs)} events, "
-                f"got {len(returned_refs)}"
-            ),
-            code=code,
-        ), None
-
-    # Step 4 — effectiveness: must not be systematically worse than move_random
     try:
-        heuristic = _build_heuristic(code, h_id, source=source)
-    except Exception as exc:
-        return ValidationResult(
-            passed=False, step_failed=4, error=f"compile error: {exc}", code=code
-        ), None
+        heuristic = guard(_build_heuristic(code, h_id, source=source))
+    except Exception as exc:  # compiled fine in the child, so unexpected
+        return _fail(2, f"compile error in-process: {exc}", code)
 
     if skip_effectiveness:
-        return (
-            ValidationResult(passed=True, step_failed=None, error="", code=code),
-            heuristic,
-        )
+        return ValidationResult(True, None, "", code), heuristic
 
     baseline = next((h for h in pool if h.id == _EFFECTIVENESS_BASELINE_ID), None)
-    if baseline is None:
-        # No baseline in pool — skip effectiveness test
-        return (
-            ValidationResult(passed=True, step_failed=None, error="", code=code),
-            heuristic,
+    try:
+        cand_avg, changed = _mean_cost(
+            instance, solution, heuristic, _EFFECTIVENESS_RUNS, random.Random(seed)
         )
-
-    rng = random.Random(seed)
-    base_avg = _baseline_cost(instance, solution, baseline, _EFFECTIVENESS_RUNS, rng)
-    rng = random.Random(seed)
-    cand_avg = _candidate_cost(instance, solution, heuristic, _EFFECTIVENESS_RUNS, rng)
-
-    # Allow up to 5% worse than baseline — the gate rejects only clear duds
-    if cand_avg > base_avg * 1.05:
-        return ValidationResult(
-            passed=False,
-            step_failed=4,
-            error=(
+    except LLMHeuristicFailure as exc:
+        return _fail(4, f"failed in the effectiveness runs: {exc}", code)
+    if changed == 0 and not sub.get("changed"):
+        return _fail(
+            4,
+            f"heuristic never changes the solution in "
+            f"{_EFFECTIVENESS_RUNS + sandbox.SUBPROCESS_RUNS} calls",
+            code,
+        )
+    if baseline is not None:
+        base_avg, _ = _mean_cost(
+            instance, solution, baseline, _EFFECTIVENESS_RUNS, random.Random(seed)
+        )
+        if cand_avg > base_avg * _EFFECTIVENESS_TOLERANCE:
+            return _fail(
+                4,
                 f"effectiveness gate failed: candidate avg cost {cand_avg:.0f} "
-                f"> baseline {base_avg:.0f} * 1.05"
-            ),
-            code=code,
-        ), None
+                f"> baseline {base_avg:.0f} * {_EFFECTIVENESS_TOLERANCE}",
+                code,
+            )
 
-    return (
-        ValidationResult(passed=True, step_failed=None, error="", code=code),
-        heuristic,
-    )
+    # the effectiveness runs must not count against the live error budget
+    assert isinstance(heuristic.apply, GuardedApply)
+    heuristic.apply.errors = 0
+    return ValidationResult(True, None, "", code), heuristic
