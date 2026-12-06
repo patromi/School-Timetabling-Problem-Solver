@@ -151,6 +151,9 @@ Pracuj etapami. Przed rozpoczęciem etapu przedstaw krótki plan plików i inter
 > `experiments.py --tuned data/results/tuning_v4/best_config.json` uruchamia konfigurację ze strojenia;
 > pliki LLM (kod, replay, cache) idą do `--llm-dir` (domyślnie `<output>_llm/`), żeby nowy eksperyment
 > nie odtwarzał heurystyk ze starego. Audyt dowolnego korpusu: `scripts/audit_llm_corpus.py`.
+> Nowa heurystyka w UCB (`add_heuristic`) startuje z Q równym najlepszemu Q wypróbowanych heurystyk
+> w danym stanie (stałe 0.5 przy dostrojonym alpha = 0.00157 dało dwóm bezużytecznym heurystykom R1
+> 54% pozostałego budżetu); wymuszona eksploracja (n = 0) nadal wybiera ją najpierw.
 
 Obecnie zaimplementowany pipeline to construct + Late Acceptance Hill Climbing (LAHC), czyli **etap
 przejściowy sprzed powyższej specyfikacji** — nie ma jeszcze selektora RL (Etap 6) ani generatora LLM

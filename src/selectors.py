@@ -147,9 +147,10 @@ class UCBSelector:
     cells from 54 to 18 and speeding up convergence on instances with a small
     iteration budget.
 
-    New heuristics are initialised with an optimistic Q (`initial_q`) in all
-    states, ensuring they are explored before any established heuristic is
-    selected again (the protection period). When the pool exceeds `pool_limit`,
+    Heuristics of the starting pool get Q = `initial_q`; one added mid-run
+    (`add_heuristic`) gets the best Q of the tried heuristics in each state,
+    and forced exploration (n == 0) tries it before any established
+    heuristic is selected again. When the pool exceeds `pool_limit`,
     `try_remove_weakest` identifies the lowest-average-Q non-protected
     heuristic that has been pulled at least `min_pulls_before_removal` times.
 
@@ -238,20 +239,30 @@ class UCBSelector:
     def add_heuristic(
         self, heuristic: Heuristic, initial_q: float | None = None
     ) -> None:
-        """Explicitly register a heuristic with optimistic initialisation.
+        """Register a heuristic that enters the pool mid-run (LLM, Etap 7).
 
-        Called by the LLM pipeline (Etap 7) when a new heuristic enters the
-        pool at a synchronisation point. The explicit `initial_q` overrides the
-        instance default when a caller wants a specific value."""
-        q = (
-            initial_q
-            if initial_q is not None
-            else self.initial_q_map.get(heuristic.id, self.initial_q)
+        Without an explicit `initial_q` (or an `initial_q_map` entry) the new
+        heuristic starts, in every state, at the best Q any heuristic already
+        tried in that state has there -- a tie with the current best, so it
+        is still optimistic, and forced exploration (n == 0) tries it first.
+        A fixed `self.initial_q` (0.5) is used only in a state no heuristic
+        has been tried in yet. With a fixed 0.5 and the tuned alpha (0.00157)
+        a useless heuristic needed ~1500 failures before its Q fell to the
+        level of the others: two DeepSeek-R1 heuristics took 54% of the
+        remaining budget (BR-SA-00, 06.12.2026)."""
+        fixed = (
+            initial_q if initial_q is not None else self.initial_q_map.get(heuristic.id)
         )
         for s in self._all_states:
             key = (s, heuristic.id)
             if key not in self._stats:
+                q = fixed if fixed is not None else self._best_tried_q(s)
                 self._stats[key] = (q, 0.0)
+
+    def _best_tried_q(self, state: SolverState) -> float:
+        """Highest Q among heuristics pulled in `state`; initial_q if none."""
+        tried = [q for (s, _), (q, n) in self._stats.items() if s == state and n > 0]
+        return max(tried) if tried else self.initial_q
 
     def select(
         self,

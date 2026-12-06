@@ -218,6 +218,24 @@ def test_ucb_add_heuristic_uses_instance_default_when_no_q_given() -> None:
     assert q == 0.42
 
 
+def test_ucb_add_heuristic_mid_run_starts_at_best_tried_q() -> None:
+    # Q nowej heurystyki = najlepsze Q wypróbowanych w danym stanie, nie 0.5:
+    # przy dostrojonym alpha 0.5 trzymało bezużyteczną heurystykę ~1500 wywołań
+    sel = UCBSelector(initial_q=0.5)
+    a, b = _dummy_heuristic("a"), _dummy_heuristic("b")
+    sel._stats[((0, 0), "a")] = (0.03, 50.0)
+    sel._stats[((0, 0), "b")] = (0.08, 20.0)
+    sel._stats[((1, 0), "a")] = (0.2, 5.0)
+    sel._stats[((1, 1), "a")] = (0.9, 0.0)  # niewypróbowana: nie liczy się
+    new = _dummy_heuristic("llm_new")
+    sel.add_heuristic(new)
+    assert sel._stats[((0, 0), new.id)] == (0.08, 0.0)
+    assert sel._stats[((1, 0), new.id)] == (0.2, 0.0)
+    assert sel._stats[((1, 1), new.id)] == (0.5, 0.0)  # brak wypróbowanych
+    # n == 0: wymuszona eksploracja i tak wybiera ją najpierw
+    assert sel.select([a, b, new], random.Random(0), state=(0, 0)) is new
+
+
 def test_ucb_add_heuristic_does_not_overwrite_existing_stats() -> None:
     sel = UCBSelector()
     h = _dummy_heuristic("existing")
