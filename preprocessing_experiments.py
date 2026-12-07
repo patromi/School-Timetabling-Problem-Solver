@@ -100,10 +100,17 @@ class ExperimentResult:
 def _make_selector(
     selector_name: str, initial_q_map: dict[str, float] | None = None
 ) -> "HeuristicSelector":
-    from src.selectors import EpsilonGreedySelector, RandomSelector, UCBSelector
+    from src.selectors import (
+        DiscountedUCBSelector,
+        EpsilonGreedySelector,
+        RandomSelector,
+        UCBSelector,
+    )
 
     if selector_name == "epsilon-greedy":
         return EpsilonGreedySelector(initial_q_map=initial_q_map)
+    if selector_name == "ucb-discounted":
+        return DiscountedUCBSelector(initial_q_map=initial_q_map)
     if selector_name == "ucb":
         return UCBSelector(initial_q_map=initial_q_map)
     return RandomSelector()
@@ -114,8 +121,18 @@ def _make_acceptance(
     time_limit: float | None,
     iterations: int,
 ) -> "AcceptanceCriterion":
-    from src.acceptance import AutoSAAcceptance, LAHCAcceptance
+    from src.acceptance import (
+        AutoSAAcceptance,
+        LAHCAcceptance,
+        LexicographicSAAcceptance,
+    )
 
+    if acceptance_name == "sa-lex":
+        if time_limit is not None:
+            return LexicographicSAAcceptance(time_budget=time_limit, reheat="remaining")
+        return LexicographicSAAcceptance(
+            iteration_budget=iterations, reheat="remaining"
+        )
     if acceptance_name == "sa":
         if time_limit is not None:
             return AutoSAAcceptance(time_budget=time_limit, reheat="remaining")
@@ -369,14 +386,14 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--selector",
         default="ucb",
-        choices=["ucb", "epsilon-greedy", "random"],
-        help="Rodzaj selektora heurystyk (domyslnie: ucb)",
+        choices=["ucb", "ucb-discounted", "epsilon-greedy", "random"],
+        help="Rodzaj selektora heurystyk (domyslnie: ucb; ucb-discounted = Discounted UCB z PR #92)",
     )
     parser.add_argument(
         "--acceptance",
         default="sa",
-        choices=["sa", "lahc"],
-        help="Kryterium akceptacji (domyslnie: sa)",
+        choices=["sa", "sa-lex", "lahc"],
+        help="Kryterium akceptacji (domyslnie: sa; sa-lex = leksykograficzne SA z PR #92)",
     )
     parser.add_argument(
         "--archive",

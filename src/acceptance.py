@@ -12,7 +12,15 @@ by the criterion because the loop also advances on failed moves and restarts.
 import math
 import random
 import time
-from typing import Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Protocol, runtime_checkable
+
+from src.cost import evaluate_cost
+from src.evaluator_ref import INFEASIBILITY_WEIGHT
+from src.moves import time_reassign_move, time_swap_move
+
+if TYPE_CHECKING:
+    from src.incremental import IncrementalEvaluator
+    from src.model import Instance, Solution
 
 
 @runtime_checkable
@@ -269,3 +277,270 @@ class AutoSAAcceptance:
                     1,
                     self._iteration_budget - (self._start_step - self._run_start_step),
                 )
+
+
+def _median_sorted(values: list[int]) -> float:
+    n = len(values)
+    mid = n // 2
+    if n % 2 == 1:
+        return float(values[mid])
+    return 0.5 * (values[mid - 1] + values[mid])
+
+
+class LexicographicSAAcceptance:
+    """Two-mode Simulated Annealing aligned with XHSTT lexicographic (H, S) cost.
+
+    Avoids the scale coupling of flattening cost with INFEASIBILITY_WEIGHT:
+    - Infeasible mode (H_curr > 0):
+      * H_cand < H_curr is always accepted.
+      * H_cand > H_curr is accepted with probability exp(-(H_cand - H_curr) / T_hard),
+        where T_hard cools from T0_hard to t_end_hard.
+      * H_cand == H_curr is decided on soft delta (S_cand - S_curr) using T0_soft
+        (kept uncooled while H_curr > 0 so soft penalties do not block sideways
+        hard-plateau traversal).
+    - Feasible mode (H_curr == 0):
+      * Hard feasibility barrier: any candidate with H_cand > 0 is rejected.
+      * H_cand == 0 is decided on soft delta with T_soft cooling from T0_soft
+        to eff_t_end_soft over the remaining budget starting from the first
+        entry into H == 0.
+
+    T0_hard and T0_soft are calibrated deterministically from `rng` using the
+    median positive delta of sampled neighbour moves: T0 = -median(d+) / ln(p0),
+    making the schedule invariant to instance size and constraint weights.
+    """
+
+    REHEAT_MODES = ("full", "remaining")
+
+    def __init__(
+        self,
+        p0_hard: float = 0.25,
+        p0_soft: float = 0.30,
+        t_end_hard: float = 0.05,
+        t_end_soft: float = 0.05,
+        time_budget: float = 120.0,
+        iteration_budget: int | None = None,
+        reheat: str = "remaining",
+        calibration_samples: int = 64,
+    ) -> None:
+        if not (0.0 < p0_hard < 1.0):
+            raise ValueError(f"p0_hard must be in (0, 1), got {p0_hard}")
+        if not (0.0 < p0_soft < 1.0):
+            raise ValueError(f"p0_soft must be in (0, 1), got {p0_soft}")
+        if t_end_hard <= 0 or t_end_soft <= 0:
+            raise ValueError("t_end_hard and t_end_soft must be positive")
+        if time_budget <= 0:
+            raise ValueError(f"time_budget must be positive, got {time_budget}")
+        if iteration_budget is not None and iteration_budget <= 0:
+            raise ValueError(
+                f"iteration_budget must be positive, got {iteration_budget}"
+            )
+        if reheat not in self.REHEAT_MODES:
+            raise ValueError(
+                f"reheat must be one of {self.REHEAT_MODES}, got {reheat!r}"
+            )
+        if calibration_samples < 0:
+            raise ValueError("calibration_samples must be non-negative")
+
+        self._p0_hard = p0_hard
+        self._p0_soft = p0_soft
+        self._t_end_hard = t_end_hard
+        self._t_end_soft = t_end_soft
+        self._eff_t_end_soft = t_end_soft
+        self._time_budget = time_budget
+        self._iteration_budget = iteration_budget
+        self._reheat = reheat
+        self._calibration_samples = calibration_samples
+
+        self._t0_hard: float = max(t_end_hard, -2.0 / math.log(p0_hard))
+        self._t0_soft: float = max(t_end_soft, -5.0 / math.log(p0_soft))
+        self._in_feasible_mode: bool = False
+        self._soft_calibrated_on_feasible: bool = False
+
+        self._schedule_time = time_budget
+        self._schedule_steps = iteration_budget
+        self._run_start: float | None = None
+        self._run_start_step = 0
+        self._start: float = time.monotonic()
+        self._start_step = 0
+        self._last_step = -1
+
+    @property
+    def name(self) -> str:
+        budget = (
+            f"{self._iteration_budget}it"
+            if self._iteration_budget is not None
+            else f"{self._time_budget:.0f}s"
+        )
+        reheat = "" if self._reheat == "full" else f",reheat={self._reheat}"
+        return (
+            f"sa_lex(p0_h={self._p0_hard},p0_s={self._p0_soft},"
+            f"budget={budget}{reheat})"
+        )
+
+    @property
+    def in_feasible_mode(self) -> bool:
+        return self._in_feasible_mode
+
+    @property
+    def soft_calibrated_on_feasible(self) -> bool:
+        return self._soft_calibrated_on_feasible
+
+    def _progress_ratio(self, step: int) -> float:
+        if self._iteration_budget is not None:
+            assert self._schedule_steps is not None
+            return min(1.0, max(0.0, (step - self._start_step) / self._schedule_steps))
+        elapsed = time.monotonic() - self._start
+        return min(1.0, max(0.0, elapsed / self._schedule_time))
+
+    def hard_temperature_for(self, step: int) -> float:
+        ratio = self._progress_ratio(step)
+        return float(self._t0_hard * (self._t_end_hard / self._t0_hard) ** ratio)
+
+    def soft_temperature_for(self, step: int) -> float:
+        if not self._in_feasible_mode:
+            return self._t0_soft
+        ratio = self._progress_ratio(step)
+        return float(self._t0_soft * (self._eff_t_end_soft / self._t0_soft) ** ratio)
+
+    def temperature_for(self, step: int) -> float:
+        if self._in_feasible_mode:
+            return self.soft_temperature_for(step)
+        return self.hard_temperature_for(step)
+
+    @property
+    def temperature(self) -> float:
+        return self.temperature_for(max(0, self._last_step))
+
+    def calibrate(
+        self,
+        instance: "Instance",
+        solution: "Solution",
+        rng: random.Random,
+        evaluator: "IncrementalEvaluator | None" = None,
+        *,
+        soft_only: bool = False,
+    ) -> None:
+        """Estimate T0_hard and T0_soft from median worsening neighbour deltas."""
+        if self._calibration_samples <= 0:
+            return
+        base = (
+            evaluator.cost
+            if evaluator is not None
+            else evaluate_cost(instance, solution)
+        )
+        dh_pos: list[int] = []
+        ds_pos: list[int] = []
+        for _ in range(self._calibration_samples):
+            move_fn = time_reassign_move if rng.random() < 0.7 else time_swap_move
+            try:
+                cand = move_fn(instance, solution, rng)
+            except ValueError:
+                continue
+            c = (
+                evaluator.probe(cand)
+                if evaluator is not None
+                else evaluate_cost(instance, cand)
+            )
+            if c.infeasibility > base.infeasibility:
+                dh_pos.append(c.infeasibility - base.infeasibility)
+            if c.objective > base.objective:
+                ds_pos.append(c.objective - base.objective)
+
+        if not soft_only and dh_pos:
+            dh_pos.sort()
+            self._t0_hard = max(
+                self._t_end_hard, -_median_sorted(dh_pos) / math.log(self._p0_hard)
+            )
+        if ds_pos:
+            ds_pos.sort()
+            # Floor at 5 % of the smallest positive ΔS: prevents over-aggressive
+            # cooling on landscapes where even the minimum worsening is large.
+            self._eff_t_end_soft = max(self._t_end_soft, 0.05 * ds_pos[0])
+            self._t0_soft = max(
+                self._eff_t_end_soft,
+                -_median_sorted(ds_pos) / math.log(self._p0_soft),
+            )
+        if base.infeasibility == 0:
+            self._soft_calibrated_on_feasible = True
+
+    def _reanchor_window(self, start_step: int) -> None:
+        self._start = time.monotonic()
+        self._start_step = start_step
+        if self._run_start is None:
+            self._run_start = self._start
+            self._run_start_step = start_step
+        if self._reheat == "remaining":
+            self._schedule_time = max(
+                1e-9, self._time_budget - (self._start - self._run_start)
+            )
+            if self._iteration_budget is not None:
+                self._schedule_steps = max(
+                    1,
+                    self._iteration_budget - (self._start_step - self._run_start_step),
+                )
+        else:
+            self._schedule_time = self._time_budget
+            self._schedule_steps = self._iteration_budget
+
+    def on_first_feasible(
+        self,
+        instance: "Instance",
+        solution: "Solution",
+        rng: random.Random,
+        step: int,
+        evaluator: "IncrementalEvaluator | None" = None,
+    ) -> None:
+        """Re-calibrate T0_soft on the newly feasible plan and anchor soft cooling."""
+        self.calibrate(instance, solution, rng, evaluator, soft_only=True)
+        self._soft_calibrated_on_feasible = True
+        self._in_feasible_mode = True
+        self._reanchor_window(step + 1)
+
+    def accepts(
+        self, current_cost: int, candidate_cost: int, rng: random.Random, step: int
+    ) -> bool:
+        h_curr, s_curr = divmod(current_cost, INFEASIBILITY_WEIGHT)
+        h_cand, s_cand = divmod(candidate_cost, INFEASIBILITY_WEIGHT)
+
+        if h_curr == 0:
+            if h_cand > 0:
+                return False
+            delta_s = s_cand - s_curr
+            if delta_s <= 0:
+                return True
+            t_soft = self.soft_temperature_for(step)
+            return t_soft > 0.0 and rng.random() < math.exp(-delta_s / t_soft)
+
+        delta_h = h_cand - h_curr
+        if delta_h < 0:
+            return True
+        if delta_h > 0:
+            t_hard = self.hard_temperature_for(step)
+            return t_hard > 0.0 and rng.random() < math.exp(-delta_h / t_hard)
+
+        delta_s = s_cand - s_curr
+        if delta_s <= 0:
+            return True
+        t_soft = self.soft_temperature_for(step)
+        return t_soft > 0.0 and rng.random() < math.exp(-delta_s / t_soft)
+
+    def after_step(self, current_cost: int, step: int) -> None:
+        self._last_step = step
+        if not self._in_feasible_mode and current_cost // INFEASIBILITY_WEIGHT == 0:
+            self._in_feasible_mode = True
+            # First feasible entry: on_first_feasible() will re-anchor a second
+            # time after calibration finishes.  For iteration-budget mode both
+            # anchors are equivalent; for time-budget mode the second (post-
+            # calibration) anchor is the precise one.  Re-entry after a
+            # perturbation (soft_calibrated_on_feasible already True) is
+            # handled here because on_first_feasible() is never called again.
+            self._reanchor_window(step + 1)
+
+    def pause(self, seconds: float) -> None:
+        self._start += seconds
+        if self._run_start is not None:
+            self._run_start += seconds
+
+    def reset(self, current_cost: int) -> None:
+        self._in_feasible_mode = current_cost // INFEASIBILITY_WEIGHT == 0
+        self._reanchor_window(self._last_step + 1)
