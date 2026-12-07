@@ -11,7 +11,7 @@ from src.evaluator_ref import (
     resolve_occurrences,
     valid_start_time_ids,
 )
-from src.incremental import IncrementalEvaluator
+from src.incremental import IncrementalEvaluator, Transaction
 from src.model import Instance, Solution, SolutionEvent
 from src.moves import (
     kempe_chain_move,
@@ -202,6 +202,7 @@ def ruin_and_recreate(
     instance: Instance,
     rng: random.Random,
     max_probe: int | None = None,
+    evaluator: IncrementalEvaluator | None = None,
 ) -> Solution:
     """ "Ruin-and-recreate" perturbation (Schrimpf et al. 1998): "ruins" a
     small random slice of the solution -- about _RUIN_FRACTION of its
@@ -209,12 +210,7 @@ def ruin_and_recreate(
     reassigning each to a uniformly random valid time, then "recreates"
     them one at a time in random order, each landing on whichever valid
     time currently minimizes total_cost given everything already rebuilt
-    (the same greedy step _best_time_for_event uses for move_best). Reaches
-    further in one call than a single move_random/move_best step -- a
-    stronger perturbation meant to help LAHC escape plateaus a one-event
-    move can't -- at the cost of being far more expensive per call (O(k)
-    full evaluations across every valid time, for each of k ruined
-    events)."""
+    (the same greedy step _best_time_for_event uses for move_best)."""
     movable = [
         i
         for i, se in enumerate(solution.events)
@@ -241,17 +237,27 @@ def ruin_and_recreate(
 
     recreate_order = list(ruined_indices)
     rng.shuffle(recreate_order)
-    # One state, advanced as each ruined event is placed -- the recreate
-    # phase is the single most expensive operator in the pool (k events x
-    # every valid time), and it used to pay a full evaluation for each of
-    # those candidates.
-    evaluator = IncrementalEvaluator(instance, current)
-    for i in recreate_order:
-        current = _best_time_for_event(
-            instance, current, i, evaluator, rng=rng, max_probe=max_probe
-        )
-        evaluator.commit(current)
-    return current
+    if evaluator is None:
+        local_eval = IncrementalEvaluator(instance, current)
+        for i in recreate_order:
+            current = _best_time_for_event(
+                instance, current, i, local_eval, rng=rng, max_probe=max_probe
+            )
+            local_eval.commit(current)
+        return current
+
+    txs: list[Transaction] = []
+    try:
+        txs.append(evaluator.evaluate(current))
+        for i in recreate_order:
+            current = _best_time_for_event(
+                instance, current, i, evaluator, rng=rng, max_probe=max_probe
+            )
+            txs.append(evaluator.evaluate(current))
+        return current
+    finally:
+        for tx in reversed(txs):
+            evaluator.rollback(tx)
 
 
 def _movable_violating_indices(
@@ -533,6 +539,9 @@ MANUAL_HEURISTICS: list[Heuristic] = [
             sol, inst, rng, max_probe=_FAST_MAX_PROBE
         ),
         incremental_safe=True,
+        apply_with_evaluator=lambda sol, inst, rng, ev: ruin_and_recreate(
+            sol, inst, rng, max_probe=_FAST_MAX_PROBE, evaluator=ev
+        ),
     ),
     Heuristic(
         id="large_perturbation",

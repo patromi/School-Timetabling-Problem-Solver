@@ -1,10 +1,15 @@
+import math
 import random
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
-from src.acceptance import AcceptanceCriterion, SimulatedAnnealingAcceptance
+from src.acceptance import (
+    AcceptanceCriterion,
+    LexicographicSAAcceptance,
+    SimulatedAnnealingAcceptance,
+)
 from src.cost import evaluate_cost
 from src.evaluator_ref import INFEASIBILITY_WEIGHT, evaluate_constraint_costs
 from src.heuristics import MANUAL_HEURISTICS, Heuristic
@@ -12,6 +17,7 @@ from src.incremental import (
     IncrementalEvaluator,
     StructuralChangeError,
     Transaction,
+    total_probes_done,
 )
 from src.llm.guard import GuardedApply, LLMHeuristicFailure
 from src.llm.pool import (
@@ -22,7 +28,12 @@ from src.llm.pool import (
 )
 from src.llm.prompt import VARIANT_A
 from src.model import Instance, Solution
-from src.selectors import HeuristicSelector, SolverState, UCBSelector
+from src.selectors import (
+    DiscountedUCBSelector,
+    HeuristicSelector,
+    SolverState,
+    UCBSelector,
+)
 from src.solve_log import SolveLogger
 
 FULL = "full"
@@ -311,7 +322,8 @@ def run_lahc(  # noqa: C901 — solver loop; complexity is inherent to the algor
     min_relative_improvement: float = 0.0,
     select_perturbations: bool = False,
     time_aware_reward: bool = False,
-    reward_mode: str = REWARD_BINARY,
+    reward_mode: str | None = None,
+    work_scale: float | None = None,
     snapshot_every: int = 5000,
     stats: RunStats | None = None,
     perturbations: bool = True,
@@ -421,12 +433,23 @@ def run_lahc(  # noqa: C901 — solver loop; complexity is inherent to the algor
         else [h for h in pool if h.id not in PERTURBATION_IDS]
     )
 
-    if reward_mode not in REWARD_MODES:
+    is_discounted_ucb = isinstance(selector, DiscountedUCBSelector)
+    eff_reward_mode = (
+        reward_mode
+        if reward_mode is not None
+        else (REWARD_LEX if is_discounted_ucb else REWARD_BINARY)
+    )
+    eff_work_scale = (
+        work_scale if work_scale is not None else (0.20 if is_discounted_ucb else 0.0)
+    )
+    if eff_reward_mode not in REWARD_MODES:
         raise ValueError(
-            f"reward_mode must be one of {REWARD_MODES}, got {reward_mode!r}"
+            f"reward_mode must be one of {REWARD_MODES}, got {eff_reward_mode!r}"
         )
     criterion: AcceptanceCriterion = (
-        acceptance if acceptance is not None else SimulatedAnnealingAcceptance()
+        acceptance
+        if acceptance is not None
+        else SimulatedAnnealingAcceptance()
     )
 
     evaluator = None if evaluation == FULL else IncrementalEvaluator(instance, initial)
@@ -436,6 +459,8 @@ def run_lahc(  # noqa: C901 — solver loop; complexity is inherent to the algor
     ).as_scalar()
     best, best_cost = current, current_cost
     criterion.reset(current_cost)
+    if isinstance(criterion, LexicographicSAAcceptance):
+        criterion.calibrate(instance, current, rng, evaluator)
     last_progress_time = time.monotonic()
     t_start = time.monotonic()
 
@@ -528,7 +553,8 @@ def run_lahc(  # noqa: C901 — solver loop; complexity is inherent to the algor
             min_relative_improvement=min_relative_improvement,
             best_bonus=_BEST_BONUS,
             time_aware_reward=time_aware_reward,
-            reward_mode=reward_mode,
+            reward_mode=eff_reward_mode,
+            work_scale=eff_work_scale,
             evaluation=evaluation,
             max_iterations=max_iterations,
             max_seconds=max_seconds,
@@ -678,6 +704,7 @@ def run_lahc(  # noqa: C901 — solver loop; complexity is inherent to the algor
         heuristic = selector.select(selectable, rng, state=solver_state)
         move_failed = False
         move_start = time.perf_counter()
+        probes_before = total_probes_done()
         try:
             if evaluator is not None and heuristic.apply_with_evaluator is not None:
                 # the evaluator is positioned on `current` here
@@ -706,6 +733,7 @@ def run_lahc(  # noqa: C901 — solver loop; complexity is inherent to the algor
                         )
 
         if not move_failed:
+            probes_used = total_probes_done() - probes_before
             candidate_cost, transaction = _score_candidate(
                 instance,
                 evaluator,
@@ -723,8 +751,10 @@ def run_lahc(  # noqa: C901 — solver loop; complexity is inherent to the algor
             cost_change = candidate_cost - current_cost
 
             reward = selector_reward(
-                candidate_cost, current_cost, best_cost, reward_mode, _BEST_BONUS
+                candidate_cost, current_cost, best_cost, eff_reward_mode, _BEST_BONUS
             )
+            if eff_work_scale > 0.0 and probes_used > 0:
+                reward /= 1.0 + eff_work_scale * math.log1p(probes_used)
             if time_aware_reward:
                 if mean_move_time is not None and move_time > 0:
                     reward *= min(1.0, mean_move_time / move_time)
@@ -779,6 +809,13 @@ def run_lahc(  # noqa: C901 — solver loop; complexity is inherent to the algor
 
             criterion.after_step(current_cost, step)
             _finish(evaluator, transaction, accepted, current)
+            if (
+                accepted
+                and isinstance(criterion, LexicographicSAAcceptance)
+                and not criterion.soft_calibrated_on_feasible
+                and current_cost // INFEASIBILITY_WEIGHT == 0
+            ):
+                criterion.on_first_feasible(instance, current, rng, step, evaluator)
             selector.update(heuristic, reward, state=solver_state)
             if isinstance(selector, UCBSelector) and len(pool) > selector.pool_limit:
                 to_remove = selector.try_remove_weakest(pool)

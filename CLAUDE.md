@@ -155,6 +155,13 @@ Pracuj etapami. Przed rozpoczęciem etapu przedstaw krótki plan plików i inter
 > komunikatem) przy `--preset`, akceptacji innej niż `sa`, selektorze spoza pliku (ablacje typu
 > `ucb-c=0.1`) albo ręcznym `--idle-limit`/`--reheat`/`--untuned-sa`/`--perturbations`;
 > `--tuned none` wyłącza ją wprost, `--tuned <plik>` podaje inny wynik strojenia.
+> **PR #92 (MartinDuck, scalony 07.12.2026) bez zmiany domyślnych:** `--selectors ucb-discounted`
+> (`DiscountedUCBSelector`, gamma 0.997, nagroda lex + tłumienie kosztu pracy; `ucb-discounted-g=<gamma>`)
+> i `--acceptance sa-lex` (`LexicographicSAAcceptance`, dwutrybowe SA na parze (twarde, miękkie) z
+> kalibracją z próbkowania) to opcje; `ucb` i `sa` znaczą to samo co wcześniej (też w `run_solver.py`).
+> Naprawa `kempe_chain_move` (dwudzielny łańcuch, zdarzenia wielogodzinne) i szybszy `ruin_and_recreate`
+> działają zawsze, więc **wyniki sprzed scalenia (strojenie, test4) liczono na starym Kempem**.
+> Porównanie: `scripts/slurm_compare_ucb_variants.sh` (dostrojone vs `ucb-discounted` z `sa-lex`/`sa`).
 > pliki LLM (kod, replay, cache) idą do `--llm-dir` (domyślnie `<output>_llm/`), żeby nowy eksperyment
 > nie odtwarzał heurystyk ze starego. Audyt dowolnego korpusu: `scripts/audit_llm_corpus.py`.
 > Nowa heurystyka w UCB (`add_heuristic`) startuje z Q równym najlepszemu Q wypróbowanych heurystyk

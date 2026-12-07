@@ -99,10 +99,17 @@ class RunRecord:
 
 
 def _make_selector(selector_name: str) -> "HeuristicSelector":
-    from src.selectors import EpsilonGreedySelector, RandomSelector, UCBSelector
+    from src.selectors import (
+        DiscountedUCBSelector,
+        EpsilonGreedySelector,
+        RandomSelector,
+        UCBSelector,
+    )
 
     if selector_name == "epsilon-greedy":
         return EpsilonGreedySelector()
+    if selector_name == "ucb-discounted":
+        return DiscountedUCBSelector()
     if selector_name == "ucb":
         return UCBSelector()
     return RandomSelector()
@@ -113,8 +120,18 @@ def _make_acceptance(
     time_limit: float | None,
     iterations: int,
 ) -> "AcceptanceCriterion":
-    from src.acceptance import AutoSAAcceptance, LAHCAcceptance
+    from src.acceptance import (
+        AutoSAAcceptance,
+        LAHCAcceptance,
+        LexicographicSAAcceptance,
+    )
 
+    if acceptance_name == "sa-lex":
+        if time_limit is not None:
+            return LexicographicSAAcceptance(time_budget=time_limit, reheat="remaining")
+        return LexicographicSAAcceptance(
+            iteration_budget=iterations, reheat="remaining"
+        )
     if acceptance_name == "sa":
         if time_limit is not None:
             return AutoSAAcceptance(time_budget=time_limit, reheat="remaining")
@@ -347,14 +364,14 @@ def parse_args() -> argparse.Namespace:
         "--selectors",
         nargs="+",
         default=DEFAULT_SELECTORS,
-        choices=["ucb", "epsilon-greedy", "random"],
+        choices=["ucb", "ucb-discounted", "epsilon-greedy", "random"],
         help=f"Rodzaje selektorow (domyslnie: {' '.join(DEFAULT_SELECTORS)})",
     )
     parser.add_argument(
         "--acceptance",
         default="sa",
-        choices=["sa", "lahc"],
-        help="Kryterium akceptacji (domyslnie: sa)",
+        choices=["sa", "sa-lex", "lahc"],
+        help="Kryterium akceptacji (domyslnie: sa; sa-lex = leksykograficzne SA z PR #92)",
     )
     parser.add_argument(
         "--archive",

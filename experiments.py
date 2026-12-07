@@ -150,6 +150,17 @@ def _make_selector(selector_name: str) -> "HeuristicSelector":
 
     if selector_name == "epsilon-greedy":
         return EpsilonGreedySelector()
+    if selector_name == "ucb-discounted":
+        # PR #92: Discounted UCB (gamma 0.997) with the lexicographic reward
+        # and work scaling chosen by run_lahc (reward_mode=None)
+        from src.selectors import DiscountedUCBSelector
+
+        return DiscountedUCBSelector()
+    if selector_name.startswith("ucb-discounted-g="):
+        from src.selectors import DiscountedUCBSelector
+
+        gamma = float(selector_name.removeprefix("ucb-discounted-g="))
+        return DiscountedUCBSelector(gamma=gamma)
     if selector_name == "epsilon-greedy-e02":
         return EpsilonGreedySelector(epsilon=0.2)
     if selector_name in ("ucb", "ucb-lex"):
@@ -233,8 +244,20 @@ def _make_acceptance(
     reheat: str = "remaining",
     untuned_sa: bool = False,
 ) -> "AcceptanceCriterion":
-    from src.acceptance import AutoSAAcceptance, LAHCAcceptance
+    from src.acceptance import (
+        AutoSAAcceptance,
+        LAHCAcceptance,
+        LexicographicSAAcceptance,
+    )
 
+    if acceptance_name == "sa-lex":
+        # PR #92: two-mode SA on the (hard, soft) pair, temperatures
+        # calibrated from the neighbourhood (run_lahc calls calibrate)
+        return LexicographicSAAcceptance(
+            time_budget=time_limit,
+            iteration_budget=iteration_budget,
+            reheat=reheat,
+        )
     if acceptance_name == "lahc-L10":
         return LAHCAcceptance(10)
     if acceptance_name == "lahc-L100":
@@ -317,7 +340,12 @@ def _run_one(
     else:
         selector = _make_selector(selector_name)
 
-    reward_mode = "lex" if selector_name == "ucb-lex" else "binary"
+    # None: run_lahc picks lex + work scaling for DiscountedUCBSelector
+    reward_mode: str | None = "binary"
+    if selector_name == "ucb-lex":
+        reward_mode = "lex"
+    elif selector_name.startswith("ucb-discounted"):
+        reward_mode = None
     if tuned is not None:
         from src.acceptance import AutoSAAcceptance
 
@@ -605,7 +633,10 @@ def main() -> None:
         "--acceptance",
         nargs="+",
         default=DEFAULT_ACCEPTANCE,
-        help="Acceptance criteria: sa lahc (default: sa; lahc is historical)",
+        help=(
+            "Acceptance criteria: sa lahc sa-lex (default: sa; sa-lex = two-mode "
+            "lexicographic SA of PR #92; lahc is historical)"
+        ),
     )
     parser.add_argument("--seeds", nargs="+", type=int, default=DEFAULT_SEEDS)
     parser.add_argument(
