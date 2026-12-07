@@ -14,7 +14,7 @@
 # VLLM_MODEL=... (serwer slurm_vllm_hgx2.sh).
 #
 # Konfiguracja solvera pochodzi ze strojenia (EXP_TUNED, domyślnie
-# data/results/tuning_v4/best_config.json; EXP_TUNED= wyłącza). Kod
+# configs/tuned.json; EXP_TUNED= wyłącza). Kod
 # heurystyk, replay i cache odpowiedzi LLM idą do <CSV bez .csv>_llm/, więc
 # nowy eksperyment nie odtwarza heurystyk ze starego; --resume tego samego
 # CSV korzysta z tego samego katalogu.
@@ -50,7 +50,7 @@ VLLM_MODEL="${VLLM_MODEL:-deepseek-r1}"
 LLM_MAX_TOKENS="${LLM_MAX_TOKENS:-16384}"
 LLM_HTTP_TIMEOUT="${LLM_HTTP_TIMEOUT:-1200}"
 # parametry selektora, SA, idle, nagrody z F-race (runda 4); puste = bez
-TUNED="${EXP_TUNED-data/results/tuning_v4/best_config.json}"
+TUNED="${EXP_TUNED-configs/tuned.json}"
 
 # 10 instancji w zakresie pracy (zasoby przypisane z góry), od małych do
 # dużych; zob. analiza instancji w opisie issue #46.
@@ -87,10 +87,10 @@ echo "workers   : $WORKERS"
 echo "llm-trigger: ${LLM_TRIGGER}x"
 echo "warianty  : $LLM_VARIANTS"
 echo "max_tokens: ${LLM_MAX_TOKENS}  timeout HTTP: ${LLM_HTTP_TIMEOUT}s"
-echo "tuned     : ${TUNED:-(brak, domyślne parametry experiments.py)}"
+echo "tuned     : ${TUNED:-(wyłączone, parametry z flag experiments.py)}"
 echo ""
 
-TUNED_ARGS=()
+TUNED_ARGS=(--tuned none)
 if [[ -n "$TUNED" ]]; then
     [[ "$TUNED" = /* ]] || TUNED="$PROJ/$TUNED"
     if [[ ! -f "$TUNED" ]]; then

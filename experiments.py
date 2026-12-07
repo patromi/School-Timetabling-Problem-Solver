@@ -38,6 +38,9 @@ if TYPE_CHECKING:
 from src.lfs_sync import pull_generated as _lfs_pull
 
 DEFAULT_ARCHIVE = Path(__file__).parent / "data" / "xhstt2014" / "XHSTT-2014.xml"
+# Best parameters of the selector tuning (round 4, data/results/tuning_v4), the
+# default configuration of every experiment; --tuned none switches it off.
+DEFAULT_TUNED_CONFIG = Path(__file__).parent / "configs" / "tuned.json"
 DEFAULT_INSTANCES = ["BR-SA-00", "ZA-WD-09", "AU-SA-96"]
 DEFAULT_SELECTORS = ["random", "epsilon-greedy", "ucb"]
 DEFAULT_ACCEPTANCE = ["sa"]
@@ -189,6 +192,32 @@ def _tuned_selector(name: str, cfg: dict[str, Any]) -> "HeuristicSelector":
     raise ValueError(f"--tuned nie obsługuje selektora {name!r}")
 
 
+def _preprocessing_selector(
+    instance: Any, pool: list[Any], tuned: dict[str, Any] | None
+) -> tuple["HeuristicSelector", list[Any]]:
+    """UCB with the initial Q map and pool filter of src.preprocessing; with a
+    tuning result also its c, alpha and states, as in scripts/tune_selector.py."""
+    from src.preprocessing import (
+        analyze_instance,
+        filter_heuristic_pool,
+        get_initial_q_map,
+    )
+    from src.selectors import UCBSelector
+
+    profile = analyze_instance(instance)
+    q_map = get_initial_q_map(profile)
+    if tuned is None:
+        selector = UCBSelector(initial_q_map=q_map)
+    else:
+        selector = UCBSelector(
+            initial_q_map=q_map,
+            c=tuned["c"],
+            alpha=tuned["alpha"],
+            collapse_stagnation=tuned["states"] == 2,
+        )
+    return selector, filter_heuristic_pool(profile, pool)
+
+
 def _sa_t0(selector_name: str, untuned: bool = False) -> float:
     """T0 factor of plain "sa": tuned per selector, or 0.01 for all."""
     if untuned:
@@ -282,13 +311,7 @@ def _run_one(
     base_pool = [h for h in MANUAL_HEURISTICS if h.id not in exclude_heuristics]
 
     if selector_name == "ucb-preprocessing":
-        from src.preprocessing import analyze_instance, filter_heuristic_pool, get_initial_q_map
-        from src.selectors import UCBSelector
-
-        profile = analyze_instance(instance)
-        q_map = get_initial_q_map(profile)
-        selector = UCBSelector(initial_q_map=q_map)
-        base_pool = filter_heuristic_pool(profile, base_pool)
+        selector, base_pool = _preprocessing_selector(instance, base_pool, tuned)
     elif tuned is not None:
         selector = _tuned_selector(selector_name, tuned)
     else:
@@ -539,6 +562,39 @@ def _pending_jobs(
     return [job for job in jobs if job not in done_runs]
 
 
+def _resolve_tuned(args: argparse.Namespace) -> Path | None:
+    """The tuning result to use: an explicit --tuned file, nothing for
+    --tuned none, else DEFAULT_TUNED_CONFIG when it fits the run.
+
+    The default is skipped (with a note) when the run asks for something the
+    tuned configuration would override: an older preset, an acceptance other
+    than plain SA, a selector the file does not cover (ablation variants such
+    as ucb-c=0.1) or a hand-set idle limit, reheat, SA T0 or perturbations."""
+    if args.tuned is not None:
+        return None if args.tuned.lower() == "none" else Path(args.tuned)
+    reasons = []
+    if args.preset != "domyslny":
+        reasons.append(f"--preset {args.preset}")
+    if args.acceptance != ["sa"]:
+        reasons.append(f"--acceptance {' '.join(args.acceptance)}")
+    if args.idle_limit != STAGNATION_LIMIT and args.preset == "domyslny":
+        reasons.append("--idle-limit")
+    if args.reheat != "remaining" or args.untuned_sa or args.perturbations:
+        reasons.append("--reheat/--untuned-sa/--perturbations")
+    if not reasons:
+        covered = json.loads(DEFAULT_TUNED_CONFIG.read_text(encoding="utf-8"))
+        missing = [s for s in args.selectors if s not in covered]
+        if missing:
+            reasons.append(f"selektory spoza pliku: {' '.join(missing)}")
+    if reasons:
+        print(
+            "Bez konfiguracji ze strojenia (" + "; ".join(reasons) + "): "
+            "parametry z flag experiments.py"
+        )
+        return None
+    return DEFAULT_TUNED_CONFIG
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         description="Experiment: selector + acceptance comparison on XHSTT."
@@ -697,13 +753,14 @@ def main() -> None:
     )
     parser.add_argument(
         "--tuned",
-        type=Path,
         default=None,
-        metavar="JSON",
+        metavar="JSON|none",
         help=(
             "parametry selektorów, SA (T0, t_end), idle, nagrody i premii z wyniku "
-            "strojenia, np. data/results/tuning_v4/best_config.json; nadpisuje "
-            "--acceptance, --idle-limit i --perturbations"
+            f"strojenia; domyślnie {DEFAULT_TUNED_CONFIG.relative_to(Path(__file__).parent)} "
+            "(najlepsze ze strojenia), o ile selektory są w pliku, akceptacja to sa "
+            "i nie podano --preset, --idle-limit, --reheat, --untuned-sa ani "
+            "--perturbations; 'none' wyłącza"
         ),
     )
     parser.add_argument(
@@ -719,9 +776,11 @@ def main() -> None:
     args = parser.parse_args()
     _apply_preset(args)
 
+    tuned_path = _resolve_tuned(args)
     tuned_configs: dict[str, dict[str, Any]] = {}
-    if args.tuned is not None:
-        tuned_configs = json.loads(args.tuned.read_text(encoding="utf-8"))
+    if tuned_path is not None:
+        args.tuned = tuned_path
+        tuned_configs = json.loads(tuned_path.read_text(encoding="utf-8"))
         missing = [s for s in args.selectors if s not in tuned_configs]
         if missing:
             sys.exit(f"--tuned: brak konfiguracji dla selektorów {missing} w {args.tuned}")
