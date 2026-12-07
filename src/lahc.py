@@ -112,6 +112,12 @@ class RunStats:
     # result; see src.llm.guard) and heuristics removed after too many
     llm_runtime_errors: int = 0
     llm_heuristics_dropped: int = 0
+    # LLM move operators (src.llm.operator): calls, calls whose candidate
+    # improved the current solution, calls that failed (no valid move, LLM
+    # error, broken result)
+    llm_op_calls: int = 0
+    llm_op_improved: int = 0
+    llm_op_failures: int = 0
 
 
 @dataclass
@@ -214,20 +220,50 @@ def _run_llm_operators(
     best_cost: int,
     evaluator: IncrementalEvaluator | None,
     rng: random.Random,
+    stats: RunStats,
+    logger: SolveLogger | None,
+    step: int,
 ) -> tuple[Solution, int, Solution, int]:
-    """Try each LLM operator in turn; keep any improvement.
+    """Try each LLM move operator in turn; keep a candidate only if it
+    improves the current solution (each operator sees the previous one's
+    result). Returns (current, current_cost, best, best_cost).
 
-    Operators are applied sequentially — each sees the result of the
-    previous one if it improved the solution.  Returns
-    (current, current_cost, best, best_cost).
-    """
+    An operator calls the LLM at solve time, so anything can go wrong: no
+    valid move (ValueError), a failed HTTP call or an empty answer
+    (RuntimeError, httpx errors), a result with a broken structure. Each is
+    one failed call, counted and logged; none may end the run."""
+    from src.llm.operator import NothingToRepair
+    from src.llm.sandbox import structure_error
+
     for op in operators:
+        started = time.monotonic()
+        error = ""
+        c_cost: int | None = None
         try:
             candidate = op.apply(current, instance, rng)
-        except ValueError:
-            continue
-        c_cost = evaluate_cost(instance, candidate).as_scalar()
-        if c_cost < current_cost:
+            error = structure_error(instance, current, candidate) or ""
+            if not error:
+                c_cost = evaluate_cost(instance, candidate).as_scalar()
+        except NothingToRepair:
+            continue  # feasible: the operator made no LLM call
+        except Exception as exc:  # LLM call or parsing failed
+            error = f"{type(exc).__name__}: {exc}"[:300]
+        stats.llm_op_calls += 1
+        improved = c_cost is not None and c_cost < current_cost
+        if error:
+            stats.llm_op_failures += 1
+        if logger is not None:
+            logger.log_llm_operator(
+                step=step,
+                h_id=op.id,
+                cost_before=current_cost,
+                cost_after=c_cost,
+                improved=improved,
+                seconds=round(time.monotonic() - started, 3),
+                error=error,
+            )
+        if improved and c_cost is not None:
+            stats.llm_op_improved += 1
             current, current_cost = candidate, c_cost
             if evaluator is not None:
                 evaluator.rebuild(current)
@@ -553,26 +589,68 @@ def run_lahc(  # noqa: C901 — solver loop; complexity is inherent to the algor
                     perturbation_tier = 1 if perturbation_tier == 0 else 0
 
         # --- LLM trigger (fires independently of perturbation) ---
-        if llm_enabled and _llm_stagnant >= _llm_trigger:
+        if (llm_enabled or llm_operators) and _llm_stagnant >= _llm_trigger:
             llm_started = time.monotonic()
-            new_heuristics, _llm_last_step, _llm_trigger_idx = _run_llm_trigger(
-                instance=instance,
-                current=current,
-                current_cost=current_cost,
-                pool=pool,
-                selector=selector,
-                evaluator=evaluator,
-                rng=rng,
-                step=step,
-                llm_last_step=_llm_last_step,
-                llm_stagnant=_llm_stagnant,
-                llm_prompt_variant=llm_prompt_variant,
-                llm_n_candidates=llm_n_candidates,
-                llm_stats=_llm_stats,
-                seed=seed,
-                trigger_idx=_llm_trigger_idx,
-            )
-            # stop the search clock for the time the generator took
+            new_heuristics: list[Heuristic] = []
+            if llm_enabled:
+                new_heuristics, _llm_last_step, _llm_trigger_idx = _run_llm_trigger(
+                    instance=instance,
+                    current=current,
+                    current_cost=current_cost,
+                    pool=pool,
+                    selector=selector,
+                    evaluator=evaluator,
+                    rng=rng,
+                    step=step,
+                    llm_last_step=_llm_last_step,
+                    llm_stagnant=_llm_stagnant,
+                    llm_prompt_variant=llm_prompt_variant,
+                    llm_n_candidates=llm_n_candidates,
+                    llm_stats=_llm_stats,
+                    seed=seed,
+                    trigger_idx=_llm_trigger_idx,
+                )
+            if llm_operators:
+                prev_best = best_cost
+                current, current_cost, best, best_cost = _run_llm_operators(
+                    llm_operators,
+                    instance,
+                    current,
+                    current_cost,
+                    best,
+                    best_cost,
+                    evaluator,
+                    rng,
+                    run_stats,
+                    logger,
+                    step,
+                )
+                if best_cost < prev_best:
+                    stagnant_iterations = 0
+                    run_stats.last_improvement_step = step
+                    run_stats.last_improvement_elapsed_s = round(
+                        llm_started - t_start, 3
+                    )
+                    if (
+                        run_stats.first_feasible_step is None
+                        and best_cost // INFEASIBILITY_WEIGHT == 0
+                    ):
+                        run_stats.first_feasible_step = step
+                        run_stats.first_feasible_elapsed_s = (
+                            run_stats.last_improvement_elapsed_s
+                        )
+                    if logger is not None:
+                        logger.log_new_best(
+                            step=step,
+                            heuristic_id="llm_operators",
+                            old_cost=prev_best,
+                            new_cost=best_cost,
+                            infeasibility=best_cost // INFEASIBILITY_WEIGHT,
+                            objective=best_cost % INFEASIBILITY_WEIGHT,
+                            elapsed=llm_started - t_start,
+                        )
+            # stop the search clock for the time the generator and the
+            # move operators took (LLM calls): reported as llm_s
             llm_spent = time.monotonic() - llm_started
             t_start += llm_spent
             run_stats.llm_s = round(run_stats.llm_s + llm_spent, 3)
@@ -591,21 +669,6 @@ def run_lahc(  # noqa: C901 — solver loop; complexity is inherent to the algor
                         source=h.source,
                         trigger_idx=_llm_trigger_idx - 1,
                     )
-
-            if llm_operators:
-                prev_best = best_cost
-                current, current_cost, best, best_cost = _run_llm_operators(
-                    llm_operators,
-                    instance,
-                    current,
-                    current_cost,
-                    best,
-                    best_cost,
-                    evaluator,
-                    rng,
-                )
-                if best_cost < prev_best:
-                    stagnant_iterations = 0
 
             _llm_stagnant = 0
 

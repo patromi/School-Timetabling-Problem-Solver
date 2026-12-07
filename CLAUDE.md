@@ -154,6 +154,18 @@ Pracuj etapami. Przed rozpoczęciem etapu przedstaw krótki plan plików i inter
 > Nowa heurystyka w UCB (`add_heuristic`) startuje z Q równym najlepszemu Q wypróbowanych heurystyk
 > w danym stanie (stałe 0.5 przy dostrojonym alpha = 0.00157 dało dwóm bezużytecznym heurystykom R1
 > 54% pozostałego budżetu); wymuszona eksploracja (n = 0) nadal wybiera ją najpierw.
+>
+> **Warianty promptu i tryb ruchów (07.12.2026, issue #97).** `--llm-variants a/b/rag` to trzy wersje
+> promptu w trybie „LLM pisze heurystykę” (a: agregaty, b: + przykłady kolizji, rag: + plik z `kb/`
+> wybrany regułowo po typie ograniczenia twardego o największym łącznym koszcie). Kod LLM dostaje też
+> `constraint_event_refs`/`constraint_resource_ids` (grupy zdarzeń to głównie Courses, których nie ma
+> w `Event.group_refs`); `event_ref` nie jest unikalny (zdarzenia dzielone na kawałki). Fragmenty kodu
+> z `kb/` są uruchamiane w sandboksie w `tests/test_llm_variants.py`. `--llm-operator 1/2/3/all` to
+> osobny tryb „LLM robi ruchy” (`src/llm/operator.py`): działa też bez generatora, każdy błąd to
+> nieudane wywołanie, czas LLM nie liczy się do budżetu, kawałki zdarzeń mają własne id (`e<indeks>`);
+> liczniki `llm_op_calls/improved/failures`. Na R1 (06–07.12.2026) heurystyki przechodziły 17/30
+> (a 4, b 6, rag 7 na 10), a operatory ruchów nie poprawiły planu ani razu (naprawiają tylko naruszenia
+> twarde, a dostrojony solver często dochodzi do planu wykonalnego przed pierwszą stagnacją).
 
 Obecnie zaimplementowany pipeline to construct + Late Acceptance Hill Climbing (LAHC), czyli **etap
 przejściowy sprzed powyższej specyfikacji** — nie ma jeszcze selektora RL (Etap 6) ani generatora LLM

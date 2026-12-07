@@ -112,6 +112,10 @@ class RunResult:
     llm_call_failures: int = 0
     llm_runtime_errors: int = 0
     llm_dropped: int = 0
+    # LLM move operators (--llm-operator): calls, improving calls, failures
+    llm_op_calls: int = 0
+    llm_op_improved: int = 0
+    llm_op_failures: int = 0
 
 
 def _apply_preset(args: argparse.Namespace) -> None:
@@ -410,6 +414,9 @@ def _run_one(
                         "llm_call_failures": llm_call_failures,
                         "llm_runtime_errors": run_stats.llm_runtime_errors,
                         "llm_dropped": run_stats.llm_heuristics_dropped,
+                        "llm_op_calls": run_stats.llm_op_calls,
+                        "llm_op_improved": run_stats.llm_op_improved,
+                        "llm_op_failures": run_stats.llm_op_failures,
                         "tuned": tuned,
                         "infeasibility_before": inf0,
                         "objective_before": obj0,
@@ -448,6 +455,9 @@ def _run_one(
         llm_call_failures=llm_call_failures,
         llm_runtime_errors=run_stats.llm_runtime_errors,
         llm_dropped=run_stats.llm_heuristics_dropped,
+        llm_op_calls=run_stats.llm_op_calls,
+        llm_op_improved=run_stats.llm_op_improved,
+        llm_op_failures=run_stats.llm_op_failures,
     )
 
 

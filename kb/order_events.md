@@ -29,20 +29,17 @@ The repair must know which event in the pair to move and in which direction.
    - Enumerate `valid_start_time_ids` for B.
    - Filter to those whose position relative to A's end gives a gap in
      [MinSeparation, MaxSeparation].
-   - Pick the slot with the lowest total cost among the filtered candidates.
+   - Among the filtered candidates prefer one where none of B's resources
+     (`event_resource_ids`) is busy, so the move does not create a clash.
 
 ## Useful data available in `instance` and `solution`
 ```python
-# Position (integer index) of a time slot in the global order
-time_ids = [t.id for t in instance.times]
-pos = {t: i for i, t in enumerate(time_ids)}
+# Slot indices an event occupies (also for a time fixed by the instance)
+end_pos_a = time_slots(instance, se_a)[-1]
+start_b = time_slots(instance, se_b)[0]
+gap = start_b - end_pos_a - 1
 
-# End position of an event (last slot it occupies, 0-indexed)
-end_pos = pos[se.time_ref] + se.duration - 1
-
-# Gap between event A (end_pos_a) and event B (start of B)
-gap = pos[se_b.time_ref] - end_pos_a - 1
-
-# Valid start times for an event of given duration
-slots = valid_start_time_ids(instance, duration)  # already in globals
+# Index of a candidate start time; valid start times (already available)
+starts = valid_start_time_ids(instance, se_b.duration)
+positions = {t: time_index(instance, t) for t in starts}
 ```

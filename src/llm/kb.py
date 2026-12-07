@@ -7,7 +7,8 @@ in the thesis.
 
 Retrieval priority:
   1. If the solution is infeasible, pick the KB entry for the constraint
-     type that contributes the most hard-violation cost.
+     type that contributes the most hard-violation cost (summed over all
+     constraints of that type).
   2. If feasible but highly stagnant (> STAGNATION_HIGH_THRESHOLD iterations),
      return the diversification entry.
   3. If feasible and moderately stagnant, return the soft-improvement entry.
@@ -15,7 +16,7 @@ Retrieval priority:
 
 from pathlib import Path
 
-from src.model import Constraint, Instance
+from src.model import Instance
 
 KB_DIR = Path(__file__).parent.parent.parent / "kb"
 
@@ -27,29 +28,35 @@ STAGNATION_HIGH_THRESHOLD = 500
 _CONSTRAINT_TO_KB: list[tuple[str, str]] = [
     ("AvoidClashesConstraint", "avoid_clashes_repair.md"),
     ("AssignTimeConstraint", "assign_time_repair.md"),
+    ("AvoidUnavailableTimesConstraint", "avoid_unavailable_times.md"),
     ("LimitIdleTimesConstraint", "limit_idle_times.md"),
     ("LimitBusyTimesConstraint", "limit_busy_times.md"),
     ("ClusterBusyTimesConstraint", "cluster_busy_times.md"),
     ("SpreadEventsConstraint", "spread_events.md"),
     ("LinkEventsConstraint", "link_events.md"),
     ("OrderEventsConstraint", "order_events.md"),
-    ("PreferTimesConstraint", "soft_improvement.md"),
+    ("PreferTimesConstraint", "prefer_times.md"),
     ("PreferResourcesConstraint", "soft_improvement.md"),
 ]
 
 
-def _dominant_hard_constraint(
+def _dominant_hard_type(
     instance: Instance,
     constraint_costs: tuple[int, ...],
-) -> Constraint | None:
-    """Return the Required constraint with the highest cost, or None."""
-    best: Constraint | None = None
-    best_cost = 0
+) -> str | None:
+    """Constraint type with the highest total Required cost, or None.
+
+    Summed per type, not taken from the single costliest constraint: an
+    instance often has one AvoidUnavailableTimes constraint per teacher, so
+    its 153 points of cost (FI-MP-06) were split into small pieces and a
+    single SpreadEvents constraint worth 22 won."""
+    totals: dict[str, int] = {}
     for constraint, cost in zip(instance.constraints, constraint_costs, strict=True):
-        if constraint.required and cost > best_cost:
-            best_cost = cost
-            best = constraint
-    return best
+        if constraint.required and cost > 0:
+            totals[constraint.type] = totals.get(constraint.type, 0) + cost
+    if not totals:
+        return None
+    return max(totals, key=lambda t: totals[t])
 
 
 def _load(filename: str) -> str | None:
@@ -72,10 +79,10 @@ def retrieve(
         return ""
 
     if infeasibility > 0:
-        dominant = _dominant_hard_constraint(instance, constraint_costs)
+        dominant = _dominant_hard_type(instance, constraint_costs)
         if dominant is not None:
             for constraint_type, kb_file in _CONSTRAINT_TO_KB:
-                if dominant.type == constraint_type:
+                if dominant == constraint_type:
                     text = _load(kb_file)
                     if text:
                         return text

@@ -1,21 +1,21 @@
 # Repair strategy: AssignTimeConstraint
 
 ## What this constraint means
-One or more events have no assigned start time (time_ref is None).  Every
-unassigned duration unit contributes to the infeasibility cost.
+An event has no start time.  In this solver every movable event always has a
+start time: the initial solution assigns one and heuristics only change it.
+A SolutionEvent with `time_ref is None` is NOT unassigned — its time is fixed
+by the instance, and it must stay None (setting a time there is rejected).
 
-## Suggested algorithmic approaches
-
-1. **Greedy assignment**
-   - Find all solution events where `se.time_ref is None`.
-   - For each, call `valid_start_time_ids(instance, se.duration)` and pick the
-     slot that minimises the total cost (or randomly if cost is not checked).
-
-2. **Least-loaded slot**
-   - Count how many events are already assigned to each time slot.
-   - Assign unassigned events to the slot with the fewest existing assignments.
+So this constraint is not repaired by a heuristic.  When it is the dominant
+violation, the remaining hard cost comes from clashes between events: build a
+heuristic that moves a clashing event (an event sharing a resource and a time
+slot with another one) to a start time where its resources are free.
 
 ## Useful data
 ```python
-unassigned = [se for se in solution.events if se.time_ref is None]
+# all resources of an event (preassigned ones are not in se.resources)
+resources = event_resource_ids(instance, se)
+# slot indices the event occupies, also for a time fixed by the instance
+slots = time_slots(instance, se)
+movable = [se for se in solution.events if se.time_ref is not None]
 ```

@@ -22,13 +22,16 @@ week, minimise idle time for teachers, cluster events for student groups.
    - Count how many events each teacher has per day.
    - Move an event from an overloaded teacher/day to a lighter one.
 
-4. **Greedy soft-cost descent**
-   - Pick a random event.
-   - Try all its valid start times.
-   - Move to the one that gives the lowest total cost (even if improvement is
-     tiny) — only soft cost changes since the solution is feasible.
+4. **Clash-free relocation**
+   - Pick a random event with a time_ref.
+   - Among its valid start times, keep those where none of its resources
+     (`event_resource_ids`) is busy in any of the slots it would occupy.
+   - Move it to one of them chosen by a simple local score you compute
+     yourself (e.g. fewer idle gaps for its teachers).
 
 ## Notes
-Moves must remain feasible.  After applying the move, verify that infeasibility
-is still 0 (or accept only if the full cost is lower).  The 4th approach above
-(greedy descent) is safe because it picks the globally cheapest slot.
+No cost function is available inside `apply`: the solver evaluates the
+candidate and its simulated-annealing acceptance decides whether to keep it.
+Estimate the effect with your own counts, and keep a hard-feasible solution
+feasible: do not move an event into a slot where one of its resources is
+already busy.

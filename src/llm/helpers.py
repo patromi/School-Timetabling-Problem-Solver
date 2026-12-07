@@ -17,7 +17,7 @@ from src.evaluator_ref._cache import (
     _register_instance,
     _time_positions,
 )
-from src.model import Instance, SolutionEvent
+from src.model import Constraint, Instance, SolutionEvent
 
 
 @cache
@@ -87,3 +87,22 @@ def valid_start_times(instance: Instance, duration: int) -> list[str]:
     from src.evaluator_ref import valid_start_time_ids
 
     return list(valid_start_time_ids(instance, duration))
+
+
+def constraint_event_refs(instance: Instance, constraint: Constraint) -> list[str]:
+    """Ids of the events a constraint applies to, as the evaluator resolves
+    AppliesTo: listed events plus members of its event groups, where an
+    event's Course counts as a group. In BR-SA-00 117 of 120 group references
+    of the constraints are Courses, absent from Event.group_refs; code that
+    matched only group_refs found no events (DeepSeek-R1, 06.12.2026)."""
+    from src.evaluator_ref.occurrences import _events_in_applies_to
+
+    return sorted(_events_in_applies_to(instance, constraint.applies_to))
+
+
+def constraint_resource_ids(instance: Instance, constraint: Constraint) -> list[str]:
+    """Ids of the resources a constraint applies to: listed resources plus
+    members of its resource groups."""
+    from src.evaluator_ref.occurrences import _resources_in_applies_to
+
+    return sorted(_resources_in_applies_to(instance, constraint.applies_to))

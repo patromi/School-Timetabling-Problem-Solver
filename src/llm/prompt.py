@@ -37,8 +37,22 @@ A solution is a list of SolutionEvent objects:
 The Instance exposes:
   - instance.times          — list[Time], each with .id and .name
   - instance.events         — list[Event], each with .id, .duration, .resources
-  - instance.constraints    — list[Constraint] with .type (str), .required (bool), .weight (int),
-                              .params (dict) for type-specific fields; there is NO .event_refs attribute
+  - instance.constraints    — list[Constraint] with .type (str, e.g.
+                              "AvoidClashesConstraint"), .required (bool), .weight
+                              (int), .applies_to and .params; NO .event_refs
+  - constraint.applies_to   — .events, .event_groups, .resources, .resource_groups,
+                              .time_groups, .times: lists of ids; .event_pairs
+  - constraint.params       — type-specific fields; values are strings ("2" ->
+                              int(...)); "Times" / "TimeGroups" are lists of
+                              {"reference": id, ...}
+  - constraint_event_refs(instance, constraint) → list[str] and
+    constraint_resource_ids(instance, constraint) → list[str]: the events /
+    resources a constraint applies to (groups and Courses resolved). Use them;
+    do not resolve applies_to.event_groups yourself — most event groups are
+    Courses, which are NOT listed in Event.group_refs.
+  - instance.time_groups    — list[Group] with .id, .name, .kind ("Day", "Week",
+                              "TimeGroup"); Time.group_refs lists the groups of a time
+  - instance.resources      — list[Resource] with .id, .name, .group_refs
 
 ## CONTRACT — you MUST follow this exactly
 ```python
@@ -71,12 +85,25 @@ Rules:
   index of a start time. Two events clash when they share a resource and
   their slot lists overlap.
 - Do not modify `instance` or anything reachable from it.
+- Build the result as dataclasses.replace(solution, events=new_events)
+  (Solution(...) needs instance_ref; do not construct it yourself).
+- The helpers return LISTS: wrap them in set(...) before using &, |, -
+  or .isdisjoint.
+- event_ref is NOT unique: an event may be split into several SolutionEvents
+  with the same event_ref and different durations. Identify a SolutionEvent
+  by its index in solution.events (SolutionEvent is not hashable either);
+  never key a dict by event_ref to rebuild the event list, and move one
+  piece at a time, checking the start against that piece's own duration.
+- No cost function is available inside apply: the solver evaluates the
+  candidate and decides whether to accept it. Guide the move with your own
+  counts (clashes, busy slots per day, ...), computed once per call.
 
 ## Output format
 Return ONLY the Python code — no markdown, no explanation.
 Top-level imports from the allowed list are fine. math, random, collections,
-itertools, dataclasses, valid_start_time_ids, event_resource_ids, time_slots,
-time_index and the model classes
+itertools, dataclasses, replace (= dataclasses.replace), valid_start_time_ids,
+event_resource_ids, time_slots, time_index, constraint_event_refs,
+constraint_resource_ids and the model classes
 (Solution, SolutionEvent, SolutionEventResource, Instance, Event) are already
 available without importing.\
 """
