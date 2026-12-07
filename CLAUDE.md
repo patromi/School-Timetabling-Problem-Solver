@@ -148,7 +148,13 @@ Pracuj etapami. Przed rozpoczęciem etapu przedstaw krótki plan plików i inter
 > `llm_dropped`). Kod LLM może zmieniać **tylko czasy**. Funkcje `event_resource_ids`/`time_slots`
 > (`src/llm/helpers.py`) dają pełne zasoby zdarzenia; bez nich DeepSeek-R1 szukał kolizji w samym
 > `SolutionEvent.resources` (puste przy zasobach przypisanych z góry) i nic nie przesuwał.
-> `experiments.py --tuned data/results/tuning_v4/best_config.json` uruchamia konfigurację ze strojenia;
+> Najlepsze parametry ze strojenia (runda 4, F-race, `data/results/tuning_v4/best_config.json`) są
+> zapisane w `configs/tuned.json` i od 07.12.2026 są **domyślne w `experiments.py`**: UCB c 0.00148,
+> alpha 0.00157, premia 0.791, nagroda `lex`, idle 8596, SA T0 0.00933 → t_end 0.0101;
+> epsilon-greedy eps 0.5, alpha 0.024; random tylko SA. Domyślna konfiguracja wyłącza się sama (z
+> komunikatem) przy `--preset`, akceptacji innej niż `sa`, selektorze spoza pliku (ablacje typu
+> `ucb-c=0.1`) albo ręcznym `--idle-limit`/`--reheat`/`--untuned-sa`/`--perturbations`;
+> `--tuned none` wyłącza ją wprost, `--tuned <plik>` podaje inny wynik strojenia.
 > pliki LLM (kod, replay, cache) idą do `--llm-dir` (domyślnie `<output>_llm/`), żeby nowy eksperyment
 > nie odtwarzał heurystyk ze starego. Audyt dowolnego korpusu: `scripts/audit_llm_corpus.py`.
 > Nowa heurystyka w UCB (`add_heuristic`) startuje z Q równym najlepszemu Q wypróbowanych heurystyk
