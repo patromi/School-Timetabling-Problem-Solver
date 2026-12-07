@@ -215,6 +215,8 @@ def exec_namespace() -> dict[str, Any]:
     from collections import defaultdict
 
     from src.llm.helpers import (
+        constraint_event_refs,
+        constraint_resource_ids,
         event_resource_ids,
         time_index,
         time_slots,
@@ -252,6 +254,10 @@ def exec_namespace() -> dict[str, Any]:
         "event_resource_ids": event_resource_ids,
         "time_index": time_index,
         "time_slots": time_slots,
+        "constraint_event_refs": constraint_event_refs,
+        "constraint_resource_ids": constraint_resource_ids,
+        # LLM code often calls replace(...) as if imported from dataclasses
+        "replace": dataclasses.replace,
     }
 
 

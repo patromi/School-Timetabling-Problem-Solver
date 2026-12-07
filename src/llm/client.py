@@ -197,17 +197,32 @@ def _call_openai(
     # with --reasoning-parser vLLM moves the reasoning to reasoning_content;
     # content is null when the token budget ran out before the answer
     content = _strip_reasoning(choice["message"].get("content") or "")
+    finish = choice.get("finish_reason")
+    if not content.strip() and finish == "stop":
+        # R1 sometimes ends without a separate answer and the parser leaves
+        # the whole output in reasoning_content (1 of 28 calls, 06.12.2026);
+        # its last code block is the final code -- validation checks it anyway
+        content = _last_code_block(choice["message"].get("reasoning_content") or "")
     if not content.strip():
+        hint = "raise LLM_MAX_TOKENS" if finish == "length" else "no code in the answer"
         raise RuntimeError(
-            f"empty answer (finish_reason={choice.get('finish_reason')}, "
-            f"completion_tokens={usage.get('completion_tokens', 0)}); "
-            "raise LLM_MAX_TOKENS"
+            f"empty answer (finish_reason={finish}, "
+            f"completion_tokens={usage.get('completion_tokens', 0)}); {hint}"
         )
     return (
         content,
         usage.get("prompt_tokens", 0),
         usage.get("completion_tokens", 0),
     )
+
+
+def _last_code_block(text: str) -> str:
+    """The last ```-fenced block of `text` with its fences, or ""."""
+    parts = text.split("```")
+    if len(parts) < 3:
+        return ""
+    body = parts[-2] if len(parts) % 2 == 1 else parts[-3]
+    return f"```{body}```"
 
 
 def _strip_reasoning(content: str) -> str:

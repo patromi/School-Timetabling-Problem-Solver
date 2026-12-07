@@ -129,6 +129,29 @@ class SolveLogger:
             trigger_idx=trigger_idx,
         )
 
+    def log_llm_operator(
+        self,
+        *,
+        step: int,
+        h_id: str,
+        cost_before: int,
+        cost_after: int | None,
+        improved: bool,
+        seconds: float,
+        error: str,
+    ) -> None:
+        """Record one call of an LLM move operator (src.llm.operator)."""
+        self._emit(
+            "llm_operator",
+            step=step,
+            h_id=h_id,
+            cost_before=cost_before,
+            cost_after=cost_after,
+            improved=improved,
+            seconds=seconds,
+            error=error,
+        )
+
     def log_llm_pool_drop(self, *, step: int, h_id: str, error: str) -> None:
         """Record an LLM heuristic removed after repeated failures (src.llm.guard)."""
         self._emit("llm_pool_drop", step=step, h_id=h_id, error=error)
@@ -254,7 +277,8 @@ class SolveLogger:
             and self._window_last_elapsed > self._window_start_elapsed
         ):
             iters_per_s = round(
-                self._window_size / (self._window_last_elapsed - self._window_start_elapsed),
+                self._window_size
+                / (self._window_last_elapsed - self._window_start_elapsed),
                 1,
             )
 
