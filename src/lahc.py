@@ -27,6 +27,7 @@ from src.solve_log import SolveLogger
 FULL = "full"
 INCREMENTAL = "incremental"
 VERIFY = "verify"
+NUMBA = "numba"
 
 _BEST_BONUS = 0.1
 
@@ -74,6 +75,7 @@ def selector_reward(
     if candidate_cost // INFEASIBILITY_WEIGHT < current_inf:
         return 1.0 + bonus
     return _SOFT_ONLY_REWARD + bonus
+
 
 # LLM fires after this many idle_limit multiples without a new best.
 _LLM_TRIGGER_MULTIPLIER = 3
@@ -140,6 +142,13 @@ def _score_candidate(
         except StructuralChangeError:
             transaction = None
     if transaction is None:
+        if evaluation == NUMBA:
+            from src.numba_eval import NumbaIncrementalEvaluator
+
+            return (
+                NumbaIncrementalEvaluator(instance, candidate).cost.as_scalar(),
+                None,
+            )
         return evaluate_cost(instance, candidate).as_scalar(), None
 
     cost = transaction.cost.as_scalar()
@@ -170,7 +179,8 @@ def _run_llm_trigger(
     seed: int | None,
     trigger_idx: int,
 ) -> tuple[list[Heuristic], int, int]:
-    """Fire the LLM generator and return (new_heuristics, updated_last_step, updated_trigger_idx)."""
+    """Fire the LLM generator and return
+    (new_heuristics, updated_last_step, updated_trigger_idx)."""
     c_costs = (
         evaluator.constraint_costs()
         if evaluator is not None
@@ -363,7 +373,7 @@ def run_lahc(  # noqa: C901 — solver loop; complexity is inherent to the algor
     LLM time is reported separately in `stats.llm_s`, as the project spec
     requires.
     """
-    if evaluation not in (FULL, INCREMENTAL, VERIFY):
+    if evaluation not in (FULL, INCREMENTAL, VERIFY, NUMBA):
         raise ValueError(f"unknown evaluation mode: {evaluation!r}")
 
     # Copy so LLM-generated heuristics can be appended without mutating
@@ -388,7 +398,15 @@ def run_lahc(  # noqa: C901 — solver loop; complexity is inherent to the algor
         acceptance if acceptance is not None else SimulatedAnnealingAcceptance()
     )
 
-    evaluator = None if evaluation == FULL else IncrementalEvaluator(instance, initial)
+    evaluator: Any
+    if evaluation == FULL:
+        evaluator = None
+    elif evaluation == NUMBA:
+        from src.numba_eval import NumbaIncrementalEvaluator
+
+        evaluator = NumbaIncrementalEvaluator(instance, initial)
+    else:
+        evaluator = IncrementalEvaluator(instance, initial)
     current = initial
     current_cost = (
         evaluator.cost if evaluator is not None else evaluate_cost(instance, current)
@@ -590,8 +608,14 @@ def run_lahc(  # noqa: C901 — solver loop; complexity is inherent to the algor
             if llm_operators:
                 prev_best = best_cost
                 current, current_cost, best, best_cost = _run_llm_operators(
-                    llm_operators, instance, current, current_cost,
-                    best, best_cost, evaluator, rng,
+                    llm_operators,
+                    instance,
+                    current,
+                    current_cost,
+                    best,
+                    best_cost,
+                    evaluator,
+                    rng,
                 )
                 if best_cost < prev_best:
                     stagnant_iterations = 0

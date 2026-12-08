@@ -108,6 +108,12 @@ def _best_time_for_event(
     scorer = (
         evaluator if evaluator is not None else IncrementalEvaluator(instance, solution)
     )
+    probe_best_time = getattr(scorer, "probe_best_time", None)
+    if callable(probe_best_time):
+        best_time = probe_best_time(index, candidates)
+        new_events = list(solution.events)
+        new_events[index] = replace(event, time_ref=best_time)
+        return replace(solution, events=new_events)
     best_solution: Solution | None = None
     best_cost: int | None = None
     for time_ref in candidates:
@@ -202,6 +208,7 @@ def ruin_and_recreate(
     instance: Instance,
     rng: random.Random,
     max_probe: int | None = None,
+    evaluator: IncrementalEvaluator | None = None,
 ) -> Solution:
     """ "Ruin-and-recreate" perturbation (Schrimpf et al. 1998): "ruins" a
     small random slice of the solution -- about _RUIN_FRACTION of its
@@ -245,12 +252,17 @@ def ruin_and_recreate(
     # phase is the single most expensive operator in the pool (k events x
     # every valid time), and it used to pay a full evaluation for each of
     # those candidates.
-    evaluator = IncrementalEvaluator(instance, current)
+    clone_fn = getattr(evaluator, "clone", None)
+    if callable(clone_fn):
+        local_evaluator = clone_fn()
+        local_evaluator.commit(current)
+    else:
+        local_evaluator = IncrementalEvaluator(instance, current)
     for i in recreate_order:
         current = _best_time_for_event(
-            instance, current, i, evaluator, rng=rng, max_probe=max_probe
+            instance, current, i, local_evaluator, rng=rng, max_probe=max_probe
         )
-        evaluator.commit(current)
+        local_evaluator.commit(current)
     return current
 
 
@@ -272,6 +284,11 @@ def _movable_violating_indices(
     An `evaluator` positioned on `solution` supplies the per-constraint
     costs it already tracks, so no separate evaluation pass is needed. The
     resulting set of candidate events is the same either way."""
+    movable_fn = getattr(evaluator, "movable_violating_indices", None)
+    if callable(movable_fn):
+        result: list[int] = movable_fn()
+        return result
+
     if evaluator is not None:
         occurrences = evaluator.occurrences
         constraint_costs = evaluator.constraint_costs()
@@ -398,6 +415,12 @@ def _cheapest_time(
     scorer = (
         evaluator if evaluator is not None else IncrementalEvaluator(instance, solution)
     )
+    probe_best_time = getattr(scorer, "probe_best_time", None)
+    if callable(probe_best_time):
+        best_time = probe_best_time(index, times)
+        new_events = list(solution.events)
+        new_events[index] = replace(event, time_ref=best_time)
+        return replace(solution, events=new_events)
     best_solution: Solution | None = None
     best_cost: int | None = None
     for time_ref in times:
@@ -433,6 +456,26 @@ def repair_clash(
 
     Raises ValueError if no Required AvoidClashesConstraint exists or no
     movable event takes part in a clash."""
+    clashing_fn = getattr(evaluator, "clashing_solution_indices", None)
+    min_clash_fn = getattr(evaluator, "min_clash_time_ids", None)
+    has_watched_fn = getattr(evaluator, "has_watched_resources", None)
+    if callable(clashing_fn) and callable(min_clash_fn) and callable(has_watched_fn):
+        if not has_watched_fn():
+            raise ValueError("the instance has no Required AvoidClashesConstraint")
+        clashing = clashing_fn()
+        if not clashing:
+            raise ValueError("no movable event takes part in a clash")
+        index = rng.choice(clashing)
+        event = solution.events[index]
+        assert event.duration is not None
+        candidates = list(valid_start_time_ids(instance, event.duration))
+        if not candidates:
+            raise ValueError(f"event {event.event_ref!r} has no valid start time")
+        best_times = min_clash_fn(index, candidates)
+        if max_probe is not None and len(best_times) > max_probe:
+            best_times = rng.sample(best_times, max_probe)
+        return _cheapest_time(instance, solution, index, best_times, evaluator)
+
     table = _ClashTable(instance, solution)
     if not table.watched:
         raise ValueError("the instance has no Required AvoidClashesConstraint")
@@ -533,6 +576,9 @@ MANUAL_HEURISTICS: list[Heuristic] = [
             sol, inst, rng, max_probe=_FAST_MAX_PROBE
         ),
         incremental_safe=True,
+        apply_with_evaluator=lambda sol, inst, rng, ev: ruin_and_recreate(
+            sol, inst, rng, max_probe=_FAST_MAX_PROBE, evaluator=ev
+        ),
     ),
     Heuristic(
         id="large_perturbation",
