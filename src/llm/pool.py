@@ -19,6 +19,7 @@ import random
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 from src.heuristics import Heuristic
 from src.llm import client as llm_client
@@ -42,10 +43,10 @@ LLM_COOLDOWN_ITERATIONS = 200
 class GenerationStats:
     """Cumulative acceptance-rate counters (E7-T6 logging requirement)."""
 
-    total_calls: int = 0          # number of LLM invocations
-    candidates_generated: int = 0 # total raw candidates from LLM
+    total_calls: int = 0  # number of LLM invocations
+    candidates_generated: int = 0  # total raw candidates from LLM
     passed_step: list[int] = field(default_factory=lambda: [0, 0, 0, 0])
-    accepted: int = 0             # passed all 4 steps
+    accepted: int = 0  # passed all 4 steps
 
     def record(self, results: "list[llm_validator.ValidationResult]") -> None:
         self.total_calls += 1
@@ -75,8 +76,7 @@ class GenerationStats:
         if n == 0:
             return {}
         return {
-            f"step_{i + 1}_pass_rate": self.passed_step[i] / n
-            for i in range(4)
+            f"step_{i + 1}_pass_rate": self.passed_step[i] / n for i in range(4)
         } | {"overall_acceptance_rate": self.accepted / n}
 
 
@@ -159,6 +159,7 @@ def maybe_generate(
     use_cache: bool = True,
     seed: int | None = None,
     trigger_idx: int = 0,
+    evaluator: Any = None,
 ) -> tuple[list[Heuristic], int, int]:
     """Try to generate and validate new heuristics via LLM.
 
@@ -186,9 +187,7 @@ def maybe_generate(
         replay_entries = llm_replay.load(
             seed, instance.id, variant=prompt_variant, model=model
         )
-        trigger_entries = [
-            e for e in replay_entries if e["trigger_idx"] == trigger_idx
-        ]
+        trigger_entries = [e for e in replay_entries if e["trigger_idx"] == trigger_idx]
         if trigger_entries:
             new_heuristics: list[Heuristic] = []
             replay_results: list[llm_validator.ValidationResult] = []
@@ -204,6 +203,7 @@ def maybe_generate(
                     seed=rng.randint(0, 2**31),
                     skip_effectiveness=True,
                     source="llm_replay",
+                    evaluator=evaluator,
                 )
                 replay_results.append(result)
                 if heuristic is not None:
@@ -268,9 +268,11 @@ def maybe_generate(
                 pool=pool,
                 seed=rng.randint(0, 2**31),
                 source="llm_fresh",
+                evaluator=evaluator,
             )
         except Exception as exc:
             import traceback
+
             result = llm_validator.ValidationResult(
                 passed=False,
                 step_failed=2,

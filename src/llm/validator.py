@@ -20,7 +20,6 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass
 from typing import Any
 
-from src.cost import evaluate_cost
 from src.evaluator_ref import valid_start_time_ids
 from src.heuristics import Heuristic
 from src.llm import sandbox
@@ -43,17 +42,43 @@ class ValidationResult:
 
 _SAFE_BUILTINS: dict[str, object] = {
     "__import__": _make_restricted_import(),
-    "len": len, "range": range, "enumerate": enumerate, "zip": zip,
-    "list": list, "tuple": tuple, "dict": dict, "set": set,
-    "frozenset": frozenset, "max": max, "min": min, "sum": sum,
-    "abs": abs, "sorted": sorted, "reversed": reversed, "filter": filter,
-    "map": map, "any": any, "all": all, "isinstance": isinstance,
-    "hasattr": hasattr, "getattr": getattr, "type": type,
-    "bool": bool, "int": int, "float": float, "str": str, "repr": repr,
-    "print": print, "ValueError": ValueError, "TypeError": TypeError,
-    "IndexError": IndexError, "KeyError": KeyError,
+    "len": len,
+    "range": range,
+    "enumerate": enumerate,
+    "zip": zip,
+    "list": list,
+    "tuple": tuple,
+    "dict": dict,
+    "set": set,
+    "frozenset": frozenset,
+    "max": max,
+    "min": min,
+    "sum": sum,
+    "abs": abs,
+    "sorted": sorted,
+    "reversed": reversed,
+    "filter": filter,
+    "map": map,
+    "any": any,
+    "all": all,
+    "isinstance": isinstance,
+    "hasattr": hasattr,
+    "getattr": getattr,
+    "type": type,
+    "bool": bool,
+    "int": int,
+    "float": float,
+    "str": str,
+    "repr": repr,
+    "print": print,
+    "ValueError": ValueError,
+    "TypeError": TypeError,
+    "IndexError": IndexError,
+    "KeyError": KeyError,
     "StopIteration": StopIteration,
-    "True": True, "False": False, "None": None,
+    "True": True,
+    "False": False,
+    "None": None,
 }
 
 
@@ -93,20 +118,36 @@ def _build_heuristic(code: str, h_id: str, source: str = "llm_fresh") -> Heurist
     )
 
 
+def _make_scorer(instance: Instance, solution: Solution, evaluator: Any) -> Any:
+    eval_sol: object = getattr(evaluator, "solution", None)
+    if (
+        evaluator is not None
+        and callable(getattr(evaluator, "probe", None))
+        and eval_sol is solution
+    ):
+        return evaluator
+    from src.numba_eval import NumbaIncrementalEvaluator
+
+    return NumbaIncrementalEvaluator(instance, solution)
+
+
 def _baseline_cost(
     instance: Instance,
     solution: Solution,
     baseline_heuristic: Heuristic,
     n_runs: int,
     rng: random.Random,
+    evaluator: Any = None,
 ) -> float:
+    scorer = _make_scorer(instance, solution, evaluator)
+    fallback_cost = int(scorer.cost.as_scalar())
     total = 0.0
     for _ in range(n_runs):
         try:
             candidate = baseline_heuristic.apply(solution, instance, rng)
-            total += evaluate_cost(instance, candidate).as_scalar()
+            total += int(scorer.probe(candidate).as_scalar())
         except ValueError:
-            total += evaluate_cost(instance, solution).as_scalar()
+            total += fallback_cost
     return total / n_runs
 
 
@@ -116,14 +157,17 @@ def _candidate_cost(
     heuristic: Heuristic,
     n_runs: int,
     rng: random.Random,
+    evaluator: Any = None,
 ) -> float:
+    scorer = _make_scorer(instance, solution, evaluator)
+    fallback_cost = int(scorer.cost.as_scalar())
     total = 0.0
     for _ in range(n_runs):
         try:
             candidate = heuristic.apply(solution, instance, rng)
-            total += evaluate_cost(instance, candidate).as_scalar()
+            total += int(scorer.probe(candidate).as_scalar())
         except ValueError:
-            total += evaluate_cost(instance, solution).as_scalar()
+            total += fallback_cost
     return total / n_runs
 
 
@@ -136,6 +180,7 @@ def validate(
     seed: int = 0,
     skip_effectiveness: bool = False,
     source: str = "llm_fresh",
+    evaluator: Any = None,
 ) -> tuple[ValidationResult, Heuristic | None]:
     """Run the 4-step validation pipeline.
 
@@ -144,6 +189,8 @@ def validate(
             already passed the effectiveness gate on first run).
         source: Propagated to the Heuristic.source field ("llm_fresh" or
             "llm_replay").
+        evaluator: Optional incremental/Numba evaluator positioned on `solution`
+            for fast Step 4 scoring.
 
     Returns:
         (ValidationResult, Heuristic) if all steps pass, else (result, None).
@@ -198,10 +245,15 @@ def validate(
             heuristic,
         )
 
+    scorer = _make_scorer(instance, solution, evaluator)
     rng = random.Random(seed)
-    base_avg = _baseline_cost(instance, solution, baseline, _EFFECTIVENESS_RUNS, rng)
+    base_avg = _baseline_cost(
+        instance, solution, baseline, _EFFECTIVENESS_RUNS, rng, evaluator=scorer
+    )
     rng = random.Random(seed)
-    cand_avg = _candidate_cost(instance, solution, heuristic, _EFFECTIVENESS_RUNS, rng)
+    cand_avg = _candidate_cost(
+        instance, solution, heuristic, _EFFECTIVENESS_RUNS, rng, evaluator=scorer
+    )
 
     # Allow up to 5% worse than baseline — the gate rejects only clear duds
     if cand_avg > base_avg * 1.05:

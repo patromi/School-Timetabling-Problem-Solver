@@ -80,12 +80,19 @@ class SolveResult:
 CostByType = dict[str, dict[str, int]]
 
 
-def cost_by_type(instance: Instance, solution: Solution) -> CostByType:
+def cost_by_type(
+    instance: Instance, solution: Solution, evaluation: str = "numba"
+) -> CostByType:
     """Koszt rozbity na typy ograniczen, osobno twarde ("hard") i miekkie
     ("soft"); pomija typy z zerowym kosztem. Sumy obu czesci to para
     (infeasibility, objective)."""
     out: CostByType = {"hard": {}, "soft": {}}
-    costs = evaluate_constraint_costs(instance, solution)
+    if evaluation == "numba":
+        from src.numba_eval import NumbaIncrementalEvaluator
+
+        costs = NumbaIncrementalEvaluator(instance, solution).constraint_costs()
+    else:
+        costs = evaluate_constraint_costs(instance, solution)
     for c, cost in zip(instance.constraints, costs, strict=True):
         if cost:
             part = out["hard" if c.required else "soft"]
@@ -186,7 +193,7 @@ def solve(
     t_construct = time.time()
     initial = build(instance, rng)
     construct_seconds = time.time() - t_construct
-    by_type_0 = cost_by_type(instance, initial)
+    by_type_0 = cost_by_type(instance, initial, evaluation=evaluation)
     infeasibility_0 = sum(by_type_0["hard"].values())
     objective_0 = sum(by_type_0["soft"].values())
     print(f"  Rozwiazanie poczatkowe -> infeasibility={infeasibility_0}  objective={objective_0}\n")
@@ -230,7 +237,7 @@ def solve(
         seed=seed,
     )
     elapsed = time.time() - t_start
-    by_type_1 = cost_by_type(instance, best)
+    by_type_1 = cost_by_type(instance, best, evaluation=evaluation)
 
     return SolveResult(
         best=best,
@@ -327,11 +334,11 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--evaluation",
-        choices=["incremental", "full", "verify"],
-        default="incremental",
+        choices=["numba", "incremental", "full", "verify"],
+        default="numba",
         help=(
-            "Sposob liczenia kosztu kandydatow: przyrostowo (domyslnie), "
-            "pelna ewaluacja, albo obie z porownaniem (diagnostyka)."
+            "Sposob liczenia kosztu kandydatow: numba JIT (domyslnie), "
+            "przyrostowo (Python), pelna ewaluacja, albo obie z porownaniem (diagnostyka)."
         ),
     )
     parser.add_argument(

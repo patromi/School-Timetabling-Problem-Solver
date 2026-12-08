@@ -38,11 +38,21 @@ from src.heuristics import Heuristic, _best_time_for_event, _movable_violating_i
 from src.incremental import IncrementalEvaluator
 from src.model import Instance, Solution
 
-
 # Maximum violated events sent to LLM — keeps prompts short on large instances.
 _MAX_EVENTS_IN_PROMPT = 15
 # Maximum valid slots listed per event — avoids flooding the context window.
 _MAX_SLOTS_IN_PROMPT = 20
+
+
+def _ensure_evaluator(
+    instance: Instance, solution: Solution, evaluator: IncrementalEvaluator | None
+) -> Any:
+    eval_sol: object = getattr(evaluator, "solution", None)
+    if evaluator is not None and eval_sol is solution:
+        return evaluator
+    from src.numba_eval import NumbaIncrementalEvaluator
+
+    return NumbaIncrementalEvaluator(instance, solution)
 
 
 def _format_violations(instance: Instance, constraint_costs: tuple[int, ...]) -> str:
@@ -101,17 +111,21 @@ def _parse_json_list(text: str) -> list[Any]:
 # Variant 1 — JSON moves
 # ---------------------------------------------------------------------------
 
+
 def _apply_json_moves(
-    solution: Solution, instance: Instance, rng: random.Random
+    solution: Solution,
+    instance: Instance,
+    rng: random.Random,
+    evaluator: IncrementalEvaluator | None = None,
 ) -> Solution:
     from src.llm import client as llm_client
 
-    evaluator = IncrementalEvaluator(instance, solution)
-    violated = _violated_events_payload(instance, solution, evaluator)
+    scorer = _ensure_evaluator(instance, solution, evaluator)
+    violated = _violated_events_payload(instance, solution, scorer)
     if not violated:
         raise ValueError("no violated events — nothing to repair")
 
-    constraint_costs = evaluator.constraint_costs()
+    constraint_costs = scorer.constraint_costs()
     violations_text = _format_violations(instance, constraint_costs)
 
     messages = [
@@ -157,7 +171,9 @@ def _apply_json_moves(
             continue
         if new_time not in valid_slots_by_ref[event_ref]:
             continue
-        events[idx_by_ref[event_ref]] = replace(events[idx_by_ref[event_ref]], time_ref=new_time)
+        events[idx_by_ref[event_ref]] = replace(
+            events[idx_by_ref[event_ref]], time_ref=new_time
+        )
         applied += 1
 
     if applied == 0:
@@ -169,18 +185,24 @@ def _apply_json_moves(
 # Variant 2 — Event filter + best-slot search
 # ---------------------------------------------------------------------------
 
+
 def _apply_filter(
-    solution: Solution, instance: Instance, rng: random.Random
+    solution: Solution,
+    instance: Instance,
+    rng: random.Random,
+    evaluator: IncrementalEvaluator | None = None,
 ) -> Solution:
     from src.llm import client as llm_client
 
-    evaluator = IncrementalEvaluator(instance, solution)
-    indices = _movable_violating_indices(instance, solution, evaluator)
+    scorer = _ensure_evaluator(instance, solution, evaluator)
+    indices = _movable_violating_indices(instance, solution, scorer)
     if not indices:
         raise ValueError("no violated events — nothing to repair")
 
-    violated_refs = [solution.events[i].event_ref for i in indices[:_MAX_EVENTS_IN_PROMPT]]
-    constraint_costs = evaluator.constraint_costs()
+    violated_refs = [
+        solution.events[i].event_ref for i in indices[:_MAX_EVENTS_IN_PROMPT]
+    ]
+    constraint_costs = scorer.constraint_costs()
     violations_text = _format_violations(instance, constraint_costs)
 
     messages = [
@@ -214,7 +236,11 @@ def _apply_filter(
         raise ValueError("LLM selected no valid events")
 
     current = solution
-    evaluator = IncrementalEvaluator(instance, current)
+    clone_fn = getattr(scorer, "clone", None)
+    if callable(clone_fn) and evaluator is scorer:
+        local_evaluator: Any = clone_fn()
+    else:
+        local_evaluator = scorer
     for ref in selected:
         idx_by_ref: dict[str, int] = {}
         for i, se in enumerate(current.events):
@@ -223,9 +249,9 @@ def _apply_filter(
         if ref not in idx_by_ref:
             continue
         current = _best_time_for_event(
-            instance, current, idx_by_ref[ref], evaluator, rng=rng
+            instance, current, idx_by_ref[ref], local_evaluator, rng=rng
         )
-        evaluator.commit(current)
+        local_evaluator.commit(current)
 
     return current
 
@@ -236,17 +262,22 @@ def _apply_filter(
 
 _MOVE_PATTERN = re.compile(r"MOVE:\s*(\{[^}]+\})")
 
+
 def _apply_chain(
-    solution: Solution, instance: Instance, rng: random.Random, n_moves: int = 5
+    solution: Solution,
+    instance: Instance,
+    rng: random.Random,
+    n_moves: int = 5,
+    evaluator: IncrementalEvaluator | None = None,
 ) -> Solution:
     from src.llm import client as llm_client
 
-    evaluator = IncrementalEvaluator(instance, solution)
-    violated = _violated_events_payload(instance, solution, evaluator)
+    scorer = _ensure_evaluator(instance, solution, evaluator)
+    violated = _violated_events_payload(instance, solution, scorer)
     if not violated:
         raise ValueError("no violated events — nothing to repair")
 
-    constraint_costs = evaluator.constraint_costs()
+    constraint_costs = scorer.constraint_costs()
     violations_text = _format_violations(instance, constraint_costs)
 
     events_desc = "\n".join(
@@ -296,7 +327,9 @@ def _apply_chain(
             continue
 
     if not moves:
-        raise ValueError(f"LLM returned no parseable MOVE lines: {resp.content[:300]!r}")
+        raise ValueError(
+            f"LLM returned no parseable MOVE lines: {resp.content[:300]!r}"
+        )
 
     valid_slots_by_ref = {e["event_ref"]: set(e["valid_slots"]) for e in violated}
     events = list(solution.events)
@@ -313,7 +346,9 @@ def _apply_chain(
             continue
         if new_time not in valid_slots_by_ref[event_ref]:
             continue
-        events[idx_by_ref[event_ref]] = replace(events[idx_by_ref[event_ref]], time_ref=new_time)
+        events[idx_by_ref[event_ref]] = replace(
+            events[idx_by_ref[event_ref]], time_ref=new_time
+        )
         applied += 1
 
     if applied == 0:
@@ -332,6 +367,7 @@ LLM_OPERATOR_HEURISTICS: list[Heuristic] = [
         protected=True,
         apply=_apply_json_moves,
         incremental_safe=False,
+        apply_with_evaluator=_apply_json_moves,
     ),
     Heuristic(
         id="llm_op_filter",
@@ -339,6 +375,7 @@ LLM_OPERATOR_HEURISTICS: list[Heuristic] = [
         protected=True,
         apply=_apply_filter,
         incremental_safe=False,
+        apply_with_evaluator=_apply_filter,
     ),
     Heuristic(
         id="llm_op_chain",
@@ -346,5 +383,8 @@ LLM_OPERATOR_HEURISTICS: list[Heuristic] = [
         protected=True,
         apply=lambda sol, inst, rng: _apply_chain(sol, inst, rng),
         incremental_safe=False,
+        apply_with_evaluator=lambda sol, inst, rng, ev: _apply_chain(
+            sol, inst, rng, evaluator=ev
+        ),
     ),
 ]

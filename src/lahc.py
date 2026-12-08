@@ -210,6 +210,7 @@ def _run_llm_trigger(
         n_candidates=llm_n_candidates,
         seed=seed,
         trigger_idx=trigger_idx,
+        evaluator=evaluator,
     )
 
 
@@ -222,6 +223,7 @@ def _run_llm_operators(
     best_cost: int,
     evaluator: IncrementalEvaluator | None,
     rng: random.Random,
+    evaluation: str = INCREMENTAL,
 ) -> tuple[Solution, int, Solution, int]:
     """Try each LLM operator in turn; keep any improvement.
 
@@ -231,14 +233,35 @@ def _run_llm_operators(
     """
     for op in operators:
         try:
-            candidate = op.apply(current, instance, rng)
+            if evaluator is not None and op.apply_with_evaluator is not None:
+                candidate = op.apply_with_evaluator(current, instance, rng, evaluator)
+            else:
+                candidate = op.apply(current, instance, rng)
         except ValueError:
             continue
-        c_cost = evaluate_cost(instance, candidate).as_scalar()
-        if c_cost < current_cost:
+        tx: Transaction | None = None
+        if evaluator is not None:
+            try:
+                tx = evaluator.evaluate(candidate)
+                c_cost = tx.cost.as_scalar()
+            except StructuralChangeError:
+                tx = None
+                if evaluation == NUMBA:
+                    tx = evaluator.evaluate_structural(candidate)  # type: ignore[attr-defined]
+                    assert tx is not None
+                    c_cost = tx.cost.as_scalar()
+                else:
+                    c_cost = evaluate_cost(instance, candidate).as_scalar()
+        elif evaluation == NUMBA:
+            from src.numba_eval import NumbaIncrementalEvaluator
+
+            c_cost = NumbaIncrementalEvaluator(instance, candidate).cost.as_scalar()
+        else:
+            c_cost = evaluate_cost(instance, candidate).as_scalar()
+        accepted = c_cost < current_cost
+        _finish(evaluator, tx, accepted, candidate)
+        if accepted:
             current, current_cost = candidate, c_cost
-            if evaluator is not None:
-                evaluator.rebuild(current)
             if c_cost < best_cost:
                 best, best_cost = current, c_cost
     return current, current_cost, best, best_cost
@@ -619,6 +642,7 @@ def run_lahc(  # noqa: C901 — solver loop; complexity is inherent to the algor
                     best_cost,
                     evaluator,
                     rng,
+                    evaluation=evaluation,
                 )
                 if best_cost < prev_best:
                     stagnant_iterations = 0
