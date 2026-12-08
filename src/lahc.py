@@ -421,9 +421,11 @@ def run_lahc(  # noqa: C901 — solver loop; complexity is inherent to the algor
 
     # Copy so LLM-generated heuristics can be appended without mutating
     # MANUAL_HEURISTICS or the caller's list.
-    pool: list[Heuristic] = list(
-        heuristics if heuristics is not None else MANUAL_HEURISTICS
-    )
+    pool: list[Heuristic] = [
+        h
+        for h in (heuristics if heuristics is not None else MANUAL_HEURISTICS)
+        if h.applicable is None or h.applicable(instance)
+    ]
 
     if selector is None:
         selector = UCBSelector()

@@ -2,6 +2,7 @@ import random
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 
+from src.construct import _split_duration_bounds, linked_event_groups
 from src.evaluator_ref import (
     _assigned_resource_ids,
     _events_in_applies_to,
@@ -54,6 +55,10 @@ class Heuristic:
         Callable[[Solution, Instance, random.Random, IncrementalEvaluator], Solution]
         | None
     ) = None
+    # Optional test whether the operator can do anything on an instance;
+    # run_lahc leaves it out of the pool where it cannot, so instances it
+    # does not concern keep exactly the pool (and the results) they had.
+    applicable: Callable[[Instance], bool] | None = None
 
 
 def move_random(solution: Solution, instance: Instance, rng: random.Random) -> Solution:
@@ -141,6 +146,15 @@ def move_best(
             "cannot apply a move: no solution event has a time to reassign"
         )
     index = rng.choice(candidates)
+    # A piece lined up with its LinkEvents partners moves with them, so the
+    # move does not break the link (on instances without links: never).
+    partners = _aligned_partners(instance, solution, index)
+    if partners:
+        current = solution.events[index].time_ref
+        assert current is not None
+        return _best_common_start(
+            instance, solution, [index, *partners], current, evaluator, rng, max_probe
+        )
     return _best_time_for_event(
         instance, solution, index, evaluator, rng=rng, max_probe=max_probe
     )
@@ -462,6 +476,142 @@ def repair_clash(
 
 # Probe cap used for the "fast" variants of exhaustive-search heuristics.
 # Reducing the number of candidate times probed per call trades some per-call
+def _linked_pieces(
+    solution: Solution, instance: Instance, rng: random.Random
+) -> tuple[int, list[int]]:
+    """For `linked_move`: a random piece of a random linked group's first
+    event, and the indices of the pieces that move with it (itself first)."""
+    groups = linked_event_groups(instance)
+    if not groups:
+        raise ValueError("no LinkEvents group to move")
+    group = rng.choice(groups)
+    pieces: dict[str, list[int]] = {e: [] for e in group}
+    for i, se in enumerate(solution.events):
+        if se.event_ref in pieces and se.time_ref is not None:
+            pieces[se.event_ref].append(i)
+    if not pieces[group[0]]:
+        raise ValueError(f"linked event {group[0]!r} has no timed piece")
+
+    lead_index = rng.choice(pieces[group[0]])
+    lead = solution.events[lead_index]
+    assert lead.duration is not None and lead.time_ref is not None
+    chosen = [lead_index]
+    for event_ref in group[1:]:
+        same = [
+            i for i in pieces[event_ref] if solution.events[i].duration == lead.duration
+        ]
+        if not same:
+            raise ValueError(f"linked event {event_ref!r} has no matching piece")
+        aligned = [i for i in same if solution.events[i].time_ref == lead.time_ref]
+        chosen.append(rng.choice(aligned or same))
+
+    return lead_index, chosen
+
+
+def linked_move(
+    solution: Solution,
+    instance: Instance,
+    rng: random.Random,
+    max_probe: int | None = None,
+    evaluator: IncrementalEvaluator | None = None,
+) -> Solution:
+    """Moves one piece of every event in a LinkEvents group to a common start.
+
+    Picks a linked group (`construct.linked_event_groups`) and one piece of
+    its first event; from each other event of the group it takes a piece of
+    the same duration, preferring one already at the first piece's time.
+    All of them go to whichever start is cheapest among a sample of
+    `max_probe` valid starts plus the first piece's current time -- the
+    latter only gathers the pieces, which repairs a broken link. Every
+    other operator moves one piece of one event and so can only break a
+    link (ZA-WD-09: LinkEvents is 91% of the soft cost; GR-*: Required).
+
+    Raises ValueError if the instance has no linked group or the chosen
+    group has no matching pieces."""
+    lead_index, chosen = _linked_pieces(solution, instance, rng)
+    lead = solution.events[lead_index]
+    assert lead.duration is not None and lead.time_ref is not None
+    return _best_common_start(
+        instance, solution, chosen, lead.time_ref, evaluator, rng, max_probe
+    )
+
+
+def _best_common_start(
+    instance: Instance,
+    solution: Solution,
+    indices: list[int],
+    current: str,
+    evaluator: IncrementalEvaluator | None,
+    rng: random.Random,
+    max_probe: int | None,
+) -> Solution:
+    """The solution with every piece in `indices` (all of one duration) moved
+    to the cheapest common start: a sample of `max_probe` valid starts plus
+    `current`, so gathering the pieces where the first one is is always tried."""
+    duration = solution.events[indices[0]].duration
+    assert duration is not None
+    candidates = list(valid_start_time_ids(instance, duration))
+    if max_probe is not None and len(candidates) > max_probe:
+        candidates = rng.sample(candidates, max_probe)
+    if current not in candidates:
+        candidates.append(current)
+
+    scorer = (
+        evaluator if evaluator is not None else IncrementalEvaluator(instance, solution)
+    )
+    best_solution: Solution | None = None
+    best_cost: int | None = None
+    for time_ref in candidates:
+        new_events = list(solution.events)
+        for i in indices:
+            new_events[i] = replace(new_events[i], time_ref=time_ref)
+        candidate = replace(solution, events=new_events)
+        cost = scorer.probe(candidate).as_scalar()
+        if best_cost is None or cost < best_cost:
+            best_cost, best_solution = cost, candidate
+    assert best_solution is not None
+    return best_solution
+
+
+def _aligned_partners(instance: Instance, solution: Solution, index: int) -> list[int]:
+    """Pieces of the events linked to solution.events[index] (same
+    LinkEvents group) that start at its time with its duration -- the pieces
+    a move of this one would otherwise pull out of line. Empty for an event
+    in no linked group, and so on every instance without LinkEvents."""
+    groups = linked_event_groups(instance)
+    if not groups:
+        return []
+    piece = solution.events[index]
+    group = next((g for g in groups if piece.event_ref in g), None)
+    if group is None:
+        return []
+    taken: set[str] = {piece.event_ref}
+    partners: list[int] = []
+    for i, se in enumerate(solution.events):
+        if (
+            se.event_ref in group
+            and se.event_ref not in taken
+            and se.time_ref == piece.time_ref
+            and se.duration == piece.duration
+        ):
+            taken.add(se.event_ref)  # one piece per partner event
+            partners.append(i)
+    return partners
+
+
+def _has_resizable_event(instance: Instance) -> bool:
+    """True if some event can be split in more than one way -- otherwise
+    split_resize can only scatter an event's pieces at random (ZA-WD-09,
+    GR-P3-10: split bounds (1, 1) or min = max) or finds nothing to split
+    (GR-H1-97, GR-PA-08: every event lasts one period)."""
+    for event in instance.events:
+        if event.time_ref is None and event.duration > 1:
+            min_d, max_d = _split_duration_bounds(instance, event)
+            if min_d < max_d:
+                return True
+    return False
+
+
 # quality for more iterations within a fixed time budget -- particularly useful
 # on large instances where valid_start_time_ids returns 50-60 candidates.
 _FAST_MAX_PROBE = 20
@@ -544,6 +694,19 @@ MANUAL_HEURISTICS: list[Heuristic] = [
         ),
     ),
     Heuristic(
+        id="linked_move",
+        name=f"Move linked events together (sample {_FAST_MAX_PROBE})",
+        protected=True,
+        apply=lambda sol, inst, rng: linked_move(
+            sol, inst, rng, max_probe=_FAST_MAX_PROBE
+        ),
+        incremental_safe=True,
+        apply_with_evaluator=lambda sol, inst, rng, ev: linked_move(
+            sol, inst, rng, max_probe=_FAST_MAX_PROBE, evaluator=ev
+        ),
+        applicable=lambda inst: bool(linked_event_groups(inst)),
+    ),
+    Heuristic(
         id="large_perturbation",
         name="Large random perturbation across many events",
         protected=True,
@@ -563,13 +726,12 @@ MANUAL_HEURISTICS: list[Heuristic] = [
         protected=True,
         apply=lambda sol, inst, rng: split_resize_move(inst, sol, rng),
         incremental_safe=False,
+        applicable=lambda inst: _has_resizable_event(inst),
     ),
 ]
 
 
-def _noop_apply(
-    solution: Solution, instance: Instance, rng: random.Random
-) -> Solution:
+def _noop_apply(solution: Solution, instance: Instance, rng: random.Random) -> Solution:
     raise ValueError("noop heuristic — llm-only mode has no manual operators")
 
 
