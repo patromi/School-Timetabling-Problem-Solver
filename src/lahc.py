@@ -143,6 +143,9 @@ def _score_candidate(
             transaction = None
     if transaction is None:
         if evaluation == NUMBA:
+            if evaluator is not None:
+                st_tx = evaluator.evaluate_structural(candidate)  # type: ignore[attr-defined]
+                return st_tx.cost.as_scalar(), st_tx
             from src.numba_eval import NumbaIncrementalEvaluator
 
             return (

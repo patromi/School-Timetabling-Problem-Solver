@@ -9,8 +9,9 @@ detection, and batch candidate probing in `@njit(cache=True)` machine code.
 from __future__ import annotations
 
 import math
+import random
 from collections.abc import Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import cache
 
 import numba
@@ -157,12 +158,14 @@ class CompiledInstance:
     role_to_idx: dict[str, int]
     events_by_id: dict[str, Event]
     valid_start_indices_by_dur: dict[int, NDArray[np.int32]]
+    valid_start_ids_by_dur: dict[int, tuple[str, ...]]
 
     ev_duration: NDArray[np.int32]
     watched_res_mask: NDArray[np.uint8]
     has_limit_workload: bool
     wl_res_to_slot: NDArray[np.int32]
     n_wl_resources: int
+    probe_tg_buf_size: int
 
     # Shared flat CSR pool (tg_times_flat + eg_members_flat + c_tg_flat)
     static_csr_flat: NDArray[np.int32]
@@ -426,17 +429,26 @@ def _compile_instance_cached(instance_key: int) -> CompiledInstance:  # noqa: C9
     pt_rows: list[tuple[int, int, int, int, int]] = []
     pt_weight_mult_list: list[int] = []
     pair_rows: list[tuple[int, int, int, int]] = []
+    total_probe_tg = 0
 
     for cp in idx.constraint_points:
         c = cp.constraint
         ct = _CT_MAP[c.type]
         cf = _cost_fn_code(c.cost_function)
         req = 1 if c.required else 0
+        tg_span = 0
+        if ct == _CT_SPREAD_EVENTS:
+            tg_span = int(
+                c_i32[cp.index, _C_SPREAD_END] - c_i32[cp.index, _C_SPREAD_START]
+            )
+        elif ct in (_CT_CLUSTER_BUSY_TIMES, _CT_LIMIT_BUSY_TIMES, _CT_LIMIT_IDLE_TIMES):
+            tg_span = int(c_i32[cp.index, _C_TG_END] - c_i32[cp.index, _C_TG_START])
         for pt in cp.points:
             p_idx = len(pt_rows)
             pt_key_to_idx[(cp.index, pt)] = p_idx
             mult = cp.multiplicity.get(pt, 1)
             pt_weight_mult_list.append(mult * c.weight)
+            total_probe_tg += tg_span
             if cp.kind == EVENT:
                 tgt = ev_id_to_idx[str(pt)]
             elif cp.kind == RESOURCE:
@@ -512,8 +524,10 @@ def _compile_instance_cached(instance_key: int) -> CompiledInstance:  # noqa: C9
 
     max_ev_dur = max((e.duration for e in instance.events), default=1)
     valid_start_indices_by_dur: dict[int, NDArray[np.int32]] = {}
+    valid_start_ids_by_dur: dict[int, tuple[str, ...]] = {}
     for d in range(1, max_ev_dur + 1):
         t_ids = valid_start_time_ids(instance, d)
+        valid_start_ids_by_dur[d] = t_ids
         valid_start_indices_by_dur[d] = np.array(
             [time_id_to_idx[t] for t in t_ids], dtype=np.int32
         )
@@ -531,11 +545,13 @@ def _compile_instance_cached(instance_key: int) -> CompiledInstance:  # noqa: C9
         role_to_idx=role_to_idx,
         events_by_id=dict(idx.events_by_id),
         valid_start_indices_by_dur=valid_start_indices_by_dur,
+        valid_start_ids_by_dur=valid_start_ids_by_dur,
         ev_duration=ev_duration,
         watched_res_mask=watched_res_mask,
         has_limit_workload=has_limit_workload,
         wl_res_to_slot=wl_res_to_slot,
         n_wl_resources=n_wl_resources,
+        probe_tg_buf_size=max(1, total_probe_tg),
         static_csr_flat=static_csr_flat,
         tg_times_offsets=tg_times_offsets,
         eg_members_offsets=eg_members_offsets,
@@ -910,6 +926,156 @@ def _point_cost_njit(  # noqa: C901
     )
 
 
+@numba.njit(cache=True, inline="always")
+def _fast_probe_point_cost_njit(  # noqa: C901
+    di: int,
+    p: int,
+    t0: int,
+    t1: int,
+    dur: int,
+    pt_i32: NDArray[np.int32],
+    pt_weight_mult: NDArray[np.int64],
+    pt_base_dev: NDArray[np.int64],
+    pt_base_aux: NDArray[np.int32],
+    pt_tg_off: NDArray[np.int32],
+    probe_tg_vals: NDArray[np.int32],
+    busy: NDArray[np.int32],
+    static_csr_flat: NDArray[np.int32],
+    tg_times_offsets: NDArray[np.int32],
+    time_masks: NDArray[np.uint8],
+    c_i32: NDArray[np.int32],
+    c_spread_i32: NDArray[np.int32],
+) -> int:
+    """O(1)/O(dur) delta evaluation for the 7 fast time-dependent constraint types."""
+    ct = pt_i32[p, _PT_TYPE]
+    c = pt_i32[p, _PT_CONSTRAINT]
+    tgt = pt_i32[p, _PT_TARGET]
+    dev = 0
+
+    if ct == _CT_AVOID_CLASHES:
+        dev = pt_base_dev[di]
+        m_r = pt_base_aux[di]
+        if m_r > 0:
+            for t in range(t0, t1):
+                b1 = busy[tgt, t]
+                b0 = b1 - m_r
+                if b1 > 1:
+                    dev += b1 - 1
+                if b0 > 1:
+                    dev -= b0 - 1
+
+    elif ct == _CT_AVOID_UNAVAILABLE_TIMES:
+        dev = pt_base_dev[di]
+        m_r = pt_base_aux[di]
+        if m_r > 0:
+            mask_row = c_i32[c, _C_TIME_MASK_IDX]
+            for t in range(t0, t1):
+                if time_masks[mask_row, t] != 0 and busy[tgt, t] == m_r:
+                    dev += 1
+
+    elif ct == _CT_PREFER_TIMES:
+        dev = pt_base_dev[di]
+        if pt_base_aux[di] != 0 and time_masks[c_i32[c, _C_TIME_MASK_IDX], t0] == 0:
+            dev += dur
+
+    elif ct == _CT_SPREAD_EVENTS:
+        dev = pt_base_dev[di]
+        m_ev = pt_base_aux[di]
+        if m_ev > 0:
+            off = pt_tg_off[di]
+            s_start = c_i32[c, _C_SPREAD_START]
+            s_end = c_i32[c, _C_SPREAD_END]
+            for j in range(s_end - s_start):
+                s_pos = s_start + j
+                g = c_spread_i32[s_pos, _SPREAD_TG]
+                if time_masks[g, t0] != 0:
+                    b_cnt = probe_tg_vals[off + j]
+                    s_min = c_spread_i32[s_pos, _SPREAD_MIN]
+                    s_max = c_spread_i32[s_pos, _SPREAD_MAX]
+                    dev += _shortfall_or_excess_njit(
+                        b_cnt + m_ev, s_min, s_max
+                    ) - _shortfall_or_excess_njit(b_cnt, s_min, s_max)
+
+    elif ct == _CT_CLUSTER_BUSY_TIMES:
+        active = pt_base_dev[di]
+        m_r = pt_base_aux[di]
+        if m_r > 0:
+            off = pt_tg_off[di]
+            tg_s = c_i32[c, _C_TG_START]
+            tg_e = c_i32[c, _C_TG_END]
+            for j in range(tg_e - tg_s):
+                if probe_tg_vals[off + j] == 0:
+                    g = static_csr_flat[tg_s + j]
+                    for t in range(t0, t1):
+                        if time_masks[g, t] != 0:
+                            active += 1
+                            break
+        dev = _shortfall_or_excess_njit(active, c_i32[c, _C_MIN], c_i32[c, _C_MAX])
+
+    elif ct == _CT_LIMIT_BUSY_TIMES:
+        dev = pt_base_dev[di]
+        m_r = pt_base_aux[di]
+        if m_r > 0:
+            off = pt_tg_off[di]
+            tg_s = c_i32[c, _C_TG_START]
+            tg_e = c_i32[c, _C_TG_END]
+            mn = c_i32[c, _C_MIN]
+            mx = c_i32[c, _C_MAX]
+            for j in range(tg_e - tg_s):
+                g = static_csr_flat[tg_s + j]
+                d_cnt = 0
+                for t in range(t0, t1):
+                    if time_masks[g, t] != 0 and busy[tgt, t] == m_r:
+                        d_cnt += 1
+                if d_cnt > 0:
+                    b_cnt = probe_tg_vals[off + j]
+                    if b_cnt != 0:
+                        dev -= _shortfall_or_excess_njit(b_cnt, mn, mx)
+                    dev += _shortfall_or_excess_njit(b_cnt + d_cnt, mn, mx)
+
+    elif ct == _CT_LIMIT_IDLE_TIMES:
+        idle_total = pt_base_dev[di]
+        m_r = pt_base_aux[di]
+        if m_r > 0:
+            off = pt_tg_off[di]
+            tg_s = c_i32[c, _C_TG_START]
+            tg_e = c_i32[c, _C_TG_END]
+            for j in range(tg_e - tg_s):
+                g = static_csr_flat[tg_s + j]
+                touched = False
+                for t in range(t0, t1):
+                    if time_masks[g, t] != 0:
+                        touched = True
+                        break
+                if touched:
+                    g_start = tg_times_offsets[g]
+                    g_end = tg_times_offsets[g + 1]
+                    first = -1
+                    for idx in range(g_start, g_end):
+                        if busy[tgt, static_csr_flat[idx]] > 0:
+                            first = idx
+                            break
+                    g_idle = 0
+                    if first >= 0:
+                        last = first
+                        for idx in range(g_end - 1, first, -1):
+                            if busy[tgt, static_csr_flat[idx]] > 0:
+                                last = idx
+                                break
+                        if last > first + 1:
+                            for idx in range(first + 1, last):
+                                if busy[tgt, static_csr_flat[idx]] == 0:
+                                    g_idle += 1
+                    idle_total += g_idle - probe_tg_vals[off + j]
+        dev = _shortfall_or_excess_njit(idle_total, c_i32[c, _C_MIN], c_i32[c, _C_MAX])
+
+    if dev == 0:
+        return 0
+    return int(pt_weight_mult[p]) * _apply_cost_fn_njit(
+        int(pt_i32[p, _PT_COST_FN]), dev
+    )
+
+
 @numba.njit(cache=True)
 def _rebuild_all_njit(
     n_occs: int,
@@ -1046,9 +1212,10 @@ def _filter_time_dependent_dirty_njit(
 
 
 @numba.njit(cache=True)
-def _batch_probe_times_njit(
+def _batch_probe_times_njit(  # noqa: C901
     k: int,
     cand_times: NDArray[np.int32],
+    n_cands: int,
     base_inf: int,
     base_obj: int,
     n_times: int,
@@ -1082,7 +1249,17 @@ def _batch_probe_times_njit(
     dirty_list: NDArray[np.int32],
     res_seen_stamp: NDArray[np.int32],
     scratch_time: NDArray[np.int32],
-) -> tuple[int, int]:
+    pt_base_dev: NDArray[np.int64],
+    pt_base_aux: NDArray[np.int32],
+    pt_tg_off: NDArray[np.int32],
+    probe_tg_vals: NDArray[np.int32],
+    commit_best: bool,
+    outer_dirty_stamp: NDArray[np.int32],
+    outer_d_st: int,
+    outer_tx_pt_idx: NDArray[np.int32],
+    outer_tx_pt_old_cost: NDArray[np.int64],
+    n_outer_pts: int,
+) -> tuple[int, int, int, int, int]:
     scratch_time[_ST_CTR, 3] += 1
     d_st = scratch_time[_ST_CTR, 3]
     n_dirty = _collect_dirty_for_occ_njit(
@@ -1103,55 +1280,271 @@ def _batch_probe_times_njit(
     old_t = occ_i32[_OCC_TIME, k]
     _apply_occupancy_njit(k, -1, n_times, occ_i32, occ_res_offsets, occ_res_i32, busy)
 
-    if old_t >= 0 and np.all(cand_times >= 0):
+    all_cand_nonneg = True
+    for ci in range(n_cands):
+        if cand_times[ci] < 0:
+            all_cand_nonneg = False
+            break
+    fast_ok = old_t >= 0 and all_cand_nonneg
+
+    dur = occ_i32[_OCC_DUR, k]
+    if fast_ok:
         n_dirty = _filter_time_dependent_dirty_njit(dirty_list, pt_i32, n_dirty)
+        occ_i32[_OCC_TIME, k] = -1
+        s_start = occ_res_offsets[k]
+        s_end = occ_res_offsets[k + 1]
+        tg_cursor = 0
+        for di in range(n_dirty):
+            p = dirty_list[di]
+            ct = pt_i32[p, _PT_TYPE]
+            c = pt_i32[p, _PT_CONSTRAINT]
+            tgt = pt_i32[p, _PT_TARGET]
+            if ct == _CT_AVOID_CLASHES:
+                b_dev = 0
+                for t in range(n_times):
+                    cnt = busy[tgt, t]
+                    if cnt > 1:
+                        b_dev += cnt - 1
+                pt_base_dev[di] = b_dev
+                m_r = 0
+                for s in range(s_start, s_end):
+                    if occ_res_i32[_OR_ID, s] == tgt:
+                        m_r += 1
+                pt_base_aux[di] = m_r
+            elif ct == _CT_AVOID_UNAVAILABLE_TIMES:
+                mask_row = c_i32[c, _C_TIME_MASK_IDX]
+                b_dev = 0
+                for t in range(n_times):
+                    if busy[tgt, t] > 0 and time_masks[mask_row, t] != 0:
+                        b_dev += 1
+                pt_base_dev[di] = b_dev
+                m_r = 0
+                for s in range(s_start, s_end):
+                    if occ_res_i32[_OR_ID, s] == tgt:
+                        m_r += 1
+                pt_base_aux[di] = m_r
+            elif ct == _CT_PREFER_TIMES:
+                dur_filter = c_i32[c, _C_DUR]
+                mask_row = c_i32[c, _C_TIME_MASK_IDX]
+                b_dev = 0
+                for i in range(ev_occs_offsets[tgt], ev_occs_offsets[tgt + 1]):
+                    ko = ev_occs_flat[i]
+                    if dur_filter >= 0 and occ_i32[_OCC_DUR, ko] != dur_filter:
+                        continue
+                    t = occ_i32[_OCC_TIME, ko]
+                    if t >= 0 and time_masks[mask_row, t] == 0:
+                        b_dev += occ_i32[_OCC_DUR, ko]
+                pt_base_dev[di] = b_dev
+                pt_base_aux[di] = 1 if (dur_filter < 0 or dur == dur_filter) else 0
+            elif ct == _CT_SPREAD_EVENTS:
+                m_start = eg_members_offsets[tgt]
+                m_end = eg_members_offsets[tgt + 1]
+                pt_tg_off[di] = tg_cursor
+                b_dev = 0
+                for s_pos in range(c_i32[c, _C_SPREAD_START], c_i32[c, _C_SPREAD_END]):
+                    g = c_spread_i32[s_pos, _SPREAD_TG]
+                    cnt = 0
+                    for m_i in range(m_start, m_end):
+                        ev = static_csr_flat[m_i]
+                        for i in range(ev_occs_offsets[ev], ev_occs_offsets[ev + 1]):
+                            t = occ_i32[_OCC_TIME, ev_occs_flat[i]]
+                            if t >= 0 and time_masks[g, t] != 0:
+                                cnt += 1
+                    probe_tg_vals[tg_cursor] = cnt
+                    tg_cursor += 1
+                    b_dev += _shortfall_or_excess_njit(
+                        cnt,
+                        c_spread_i32[s_pos, _SPREAD_MIN],
+                        c_spread_i32[s_pos, _SPREAD_MAX],
+                    )
+                pt_base_dev[di] = b_dev
+                ev_k = occ_i32[_OCC_EVENT, k]
+                m_ev = 0
+                for m_i in range(m_start, m_end):
+                    if static_csr_flat[m_i] == ev_k:
+                        m_ev += 1
+                pt_base_aux[di] = m_ev
+            elif ct == _CT_CLUSTER_BUSY_TIMES:
+                pt_tg_off[di] = tg_cursor
+                b_act = 0
+                for g_pos in range(c_i32[c, _C_TG_START], c_i32[c, _C_TG_END]):
+                    g = static_csr_flat[g_pos]
+                    is_act = 0
+                    for t_pos in range(tg_times_offsets[g], tg_times_offsets[g + 1]):
+                        if busy[tgt, static_csr_flat[t_pos]] > 0:
+                            is_act = 1
+                            break
+                    probe_tg_vals[tg_cursor] = is_act
+                    tg_cursor += 1
+                    b_act += is_act
+                pt_base_dev[di] = b_act
+                m_r = 0
+                for s in range(s_start, s_end):
+                    if occ_res_i32[_OR_ID, s] == tgt:
+                        m_r += 1
+                pt_base_aux[di] = m_r
+            elif ct == _CT_LIMIT_BUSY_TIMES:
+                pt_tg_off[di] = tg_cursor
+                mn = c_i32[c, _C_MIN]
+                mx = c_i32[c, _C_MAX]
+                b_dev = 0
+                for g_pos in range(c_i32[c, _C_TG_START], c_i32[c, _C_TG_END]):
+                    g = static_csr_flat[g_pos]
+                    cnt = 0
+                    for t_pos in range(tg_times_offsets[g], tg_times_offsets[g + 1]):
+                        if busy[tgt, static_csr_flat[t_pos]] > 0:
+                            cnt += 1
+                    probe_tg_vals[tg_cursor] = cnt
+                    tg_cursor += 1
+                    if cnt != 0:
+                        b_dev += _shortfall_or_excess_njit(cnt, mn, mx)
+                pt_base_dev[di] = b_dev
+                m_r = 0
+                for s in range(s_start, s_end):
+                    if occ_res_i32[_OR_ID, s] == tgt:
+                        m_r += 1
+                pt_base_aux[di] = m_r
+            elif ct == _CT_LIMIT_IDLE_TIMES:
+                pt_tg_off[di] = tg_cursor
+                b_idle = 0
+                for g_pos in range(c_i32[c, _C_TG_START], c_i32[c, _C_TG_END]):
+                    g = static_csr_flat[g_pos]
+                    g_start = tg_times_offsets[g]
+                    g_end = tg_times_offsets[g + 1]
+                    first = -1
+                    for idx in range(g_start, g_end):
+                        if busy[tgt, static_csr_flat[idx]] > 0:
+                            first = idx
+                            break
+                    g_idle = 0
+                    if first >= 0:
+                        last = first
+                        for idx in range(g_end - 1, first, -1):
+                            if busy[tgt, static_csr_flat[idx]] > 0:
+                                last = idx
+                                break
+                        if last > first + 1:
+                            for idx in range(first + 1, last):
+                                if busy[tgt, static_csr_flat[idx]] == 0:
+                                    g_idle += 1
+                    probe_tg_vals[tg_cursor] = g_idle
+                    tg_cursor += 1
+                    b_idle += g_idle
+                pt_base_dev[di] = b_idle
+                m_r = 0
+                for s in range(s_start, s_end):
+                    if occ_res_i32[_OR_ID, s] == tgt:
+                        m_r += 1
+                pt_base_aux[di] = m_r
 
     best_ci = 0
     best_scalar = 0
-    n_cands = cand_times.shape[0]
     for ci in range(n_cands):
-        occ_i32[_OCC_TIME, k] = cand_times[ci]
+        t0 = cand_times[ci]
+        occ_i32[_OCC_TIME, k] = t0
         _apply_occupancy_njit(
             k, +1, n_times, occ_i32, occ_res_offsets, occ_res_i32, busy
         )
 
         delta_inf = 0
         delta_obj = 0
-        for di in range(n_dirty):
-            p = dirty_list[di]
-            new_c = _point_cost_njit(
-                p,
-                n_times,
-                pt_i32,
-                pt_weight_mult,
-                occ_i32,
-                occ_res_offsets,
-                occ_res_i32,
-                occ_res_workloads,
-                ev_duration,
-                ev_occs_offsets,
-                ev_occs_flat,
-                busy,
-                wl_res_to_slot,
-                wl_res_occ_counts,
-                wl_res_occs,
-                static_csr_flat,
-                tg_times_offsets,
-                eg_members_offsets,
-                time_masks,
-                c_i32,
-                c_spread_i32,
-                c_res_masks,
-                pair_i32,
-                res_seen_stamp,
-                scratch_time,
-            )
-            diff = new_c - int(point_cost[p])
-            if diff != 0:
-                if pt_i32[p, _PT_REQUIRED] != 0:
-                    delta_inf += diff
+        if fast_ok:
+            t1 = t0 + dur
+            if t1 > n_times:
+                t1 = n_times
+            for di in range(n_dirty):
+                p = dirty_list[di]
+                ct = pt_i32[p, _PT_TYPE]
+                if ct == _CT_LINK_EVENTS or ct == _CT_ORDER_EVENTS:
+                    new_c = _point_cost_njit(
+                        p,
+                        n_times,
+                        pt_i32,
+                        pt_weight_mult,
+                        occ_i32,
+                        occ_res_offsets,
+                        occ_res_i32,
+                        occ_res_workloads,
+                        ev_duration,
+                        ev_occs_offsets,
+                        ev_occs_flat,
+                        busy,
+                        wl_res_to_slot,
+                        wl_res_occ_counts,
+                        wl_res_occs,
+                        static_csr_flat,
+                        tg_times_offsets,
+                        eg_members_offsets,
+                        time_masks,
+                        c_i32,
+                        c_spread_i32,
+                        c_res_masks,
+                        pair_i32,
+                        res_seen_stamp,
+                        scratch_time,
+                    )
                 else:
-                    delta_obj += diff
+                    new_c = _fast_probe_point_cost_njit(
+                        di,
+                        p,
+                        t0,
+                        t1,
+                        dur,
+                        pt_i32,
+                        pt_weight_mult,
+                        pt_base_dev,
+                        pt_base_aux,
+                        pt_tg_off,
+                        probe_tg_vals,
+                        busy,
+                        static_csr_flat,
+                        tg_times_offsets,
+                        time_masks,
+                        c_i32,
+                        c_spread_i32,
+                    )
+                diff = new_c - int(point_cost[p])
+                if diff != 0:
+                    if pt_i32[p, _PT_REQUIRED] != 0:
+                        delta_inf += diff
+                    else:
+                        delta_obj += diff
+        else:
+            for di in range(n_dirty):
+                p = dirty_list[di]
+                new_c = _point_cost_njit(
+                    p,
+                    n_times,
+                    pt_i32,
+                    pt_weight_mult,
+                    occ_i32,
+                    occ_res_offsets,
+                    occ_res_i32,
+                    occ_res_workloads,
+                    ev_duration,
+                    ev_occs_offsets,
+                    ev_occs_flat,
+                    busy,
+                    wl_res_to_slot,
+                    wl_res_occ_counts,
+                    wl_res_occs,
+                    static_csr_flat,
+                    tg_times_offsets,
+                    eg_members_offsets,
+                    time_masks,
+                    c_i32,
+                    c_spread_i32,
+                    c_res_masks,
+                    pair_i32,
+                    res_seen_stamp,
+                    scratch_time,
+                )
+                diff = new_c - int(point_cost[p])
+                if diff != 0:
+                    if pt_i32[p, _PT_REQUIRED] != 0:
+                        delta_inf += diff
+                    else:
+                        delta_obj += diff
 
         scalar = (base_inf + delta_inf) * _INFEASIBILITY_WEIGHT + (base_obj + delta_obj)
         if ci == 0 or scalar < best_scalar:
@@ -1162,9 +1555,84 @@ def _batch_probe_times_njit(
             k, -1, n_times, occ_i32, occ_res_offsets, occ_res_i32, busy
         )
 
+    if commit_best:
+        best_t = cand_times[best_ci]
+        occ_i32[_OCC_TIME, k] = best_t
+        _apply_occupancy_njit(
+            k, +1, n_times, occ_i32, occ_res_offsets, occ_res_i32, busy
+        )
+        t1 = best_t + dur
+        if t1 > n_times:
+            t1 = n_times
+        for di in range(n_dirty):
+            p = dirty_list[di]
+            old_c = int(point_cost[p])
+            ct = pt_i32[p, _PT_TYPE]
+            if fast_ok and ct != _CT_LINK_EVENTS and ct != _CT_ORDER_EVENTS:
+                new_c = _fast_probe_point_cost_njit(
+                    di,
+                    p,
+                    best_t,
+                    t1,
+                    dur,
+                    pt_i32,
+                    pt_weight_mult,
+                    pt_base_dev,
+                    pt_base_aux,
+                    pt_tg_off,
+                    probe_tg_vals,
+                    busy,
+                    static_csr_flat,
+                    tg_times_offsets,
+                    time_masks,
+                    c_i32,
+                    c_spread_i32,
+                )
+            else:
+                new_c = _point_cost_njit(
+                    p,
+                    n_times,
+                    pt_i32,
+                    pt_weight_mult,
+                    occ_i32,
+                    occ_res_offsets,
+                    occ_res_i32,
+                    occ_res_workloads,
+                    ev_duration,
+                    ev_occs_offsets,
+                    ev_occs_flat,
+                    busy,
+                    wl_res_to_slot,
+                    wl_res_occ_counts,
+                    wl_res_occs,
+                    static_csr_flat,
+                    tg_times_offsets,
+                    eg_members_offsets,
+                    time_masks,
+                    c_i32,
+                    c_spread_i32,
+                    c_res_masks,
+                    pair_i32,
+                    res_seen_stamp,
+                    scratch_time,
+                )
+            if new_c != old_c:
+                if outer_dirty_stamp[p] != outer_d_st:
+                    outer_dirty_stamp[p] = outer_d_st
+                    outer_tx_pt_idx[n_outer_pts] = p
+                    outer_tx_pt_old_cost[n_outer_pts] = old_c
+                    n_outer_pts += 1
+                point_cost[p] = new_c
+                diff = new_c - old_c
+                if pt_i32[p, _PT_REQUIRED] != 0:
+                    base_inf += diff
+                else:
+                    base_obj += diff
+        return best_t, best_scalar, base_inf, base_obj, n_outer_pts
+
     occ_i32[_OCC_TIME, k] = old_t
     _apply_occupancy_njit(k, +1, n_times, occ_i32, occ_res_offsets, occ_res_i32, busy)
-    return best_ci, best_scalar
+    return best_ci, best_scalar, base_inf, base_obj, n_outer_pts
 
 
 @numba.njit(cache=True)
@@ -1475,6 +1943,7 @@ class NumbaTransaction:
     tx_pt_old_cost: NDArray[np.int64] | None = None
     res_journal: list[tuple[int, int, int, float]] = field(default_factory=list)
     occurrence_journal: list[tuple[int, Occurrence]] = field(default_factory=list)
+    structural_target: NumbaIncrementalEvaluator | None = None
     open: bool = True
 
 
@@ -1485,10 +1954,13 @@ class NumbaIncrementalEvaluator:
         self._instance = instance
         self._compiled = compile_instance(instance)
         self._index = self._compiled.index
+        self._active_tx: NumbaTransaction | None = None
+        self._scratch_eval: NumbaIncrementalEvaluator | None = None
         self.rebuild(solution)
 
     def rebuild(self, solution: Solution) -> None:
         c = self._compiled
+        self._active_tx = None
         self._solution = solution
         self._occurrences = resolve_occurrences(self._instance, solution)
         n_occs = len(self._occurrences)
@@ -1506,6 +1978,9 @@ class NumbaIncrementalEvaluator:
                 for se in solution.events
             ],
             dtype=np.uint8,
+        )
+        self._movable_indices: tuple[int, ...] = tuple(
+            int(i) for i in np.flatnonzero(self._se_movable)
         )
         valid_durs = {
             d for d, arr in c.valid_start_indices_by_dur.items() if arr.shape[0] > 0
@@ -1595,6 +2070,19 @@ class NumbaIncrementalEvaluator:
         self._clash_se_buf = np.empty(max(1, len(solution.events)), dtype=np.int32)
         self._clash_time_buf = np.empty(max(1, c.n_times), dtype=np.int32)
 
+        self._pt_base_dev = np.zeros(max(1, c.n_points), dtype=np.int64)
+        self._pt_base_aux = np.zeros(max(1, c.n_points), dtype=np.int32)
+        self._pt_tg_off = np.zeros(max(1, c.n_points), dtype=np.int32)
+        self._probe_tg_vals = np.zeros(c.probe_tg_buf_size, dtype=np.int32)
+        self._probe_cand_buf = np.empty(max(1, c.n_times), dtype=np.int32)
+
+        self._outer_dirty_stamp = np.zeros(max(1, c.n_points), dtype=np.int32)
+        self._outer_d_st = 0
+        self._outer_tx_pt_idx = np.empty(max(1, c.n_points), dtype=np.int32)
+        self._outer_tx_pt_old_cost = np.empty(max(1, c.n_points), dtype=np.int64)
+        self._ruin_orig_k = np.empty(max(1, n_occs), dtype=np.int32)
+        self._ruin_orig_t = np.empty(max(1, n_occs), dtype=np.int32)
+
         self._infeasibility, self._objective = _rebuild_all_njit(
             n_occs,
             c.n_times,
@@ -1671,15 +2159,32 @@ class NumbaIncrementalEvaluator:
         row = self._busy[r_i]
         return {time_ids[t] for t in range(self._compiled.n_times) if row[t] > 0}
 
+    def _freeze_active_tx(self) -> None:
+        prev = self._active_tx
+        if prev is not None and prev.open:
+            if prev.time_chg_k is not None:
+                prev.time_chg_k = prev.time_chg_k.copy()
+            if prev.time_chg_old is not None:
+                prev.time_chg_old = prev.time_chg_old.copy()
+            if prev.tx_pt_idx is not None:
+                prev.tx_pt_idx = prev.tx_pt_idx.copy()
+            if prev.tx_pt_old_cost is not None:
+                prev.tx_pt_old_cost = prev.tx_pt_old_cost.copy()
+            self._active_tx = None
+
     def _changed_occurrences(self, candidate: Solution) -> list[tuple[int, Occurrence]]:
         current = self._solution.events
-        if len(candidate.events) != len(current):
+        cand_events = candidate.events
+        if len(cand_events) != len(current):
             raise StructuralChangeError(
                 "candidate has a different number of solution events"
             )
 
         changed: list[tuple[int, Occurrence]] = []
-        for position, new_event in enumerate(candidate.events):
+        occ_map = self._occ_of_solution_event
+        occs = self._occurrences
+        events_by_id = self._compiled.events_by_id
+        for position, new_event in enumerate(cand_events):
             old_event = current[position]
             if old_event is new_event:
                 continue
@@ -1689,14 +2194,34 @@ class NumbaIncrementalEvaluator:
                 )
             if old_event == new_event:
                 continue
-            event_def = self._compiled.events_by_id[new_event.event_ref]
-            occurrence = resolve_occurrence(event_def, new_event)
-            k = self._occ_of_solution_event[position]
-            if occurrence != self._occurrences[k]:
-                changed.append((k, occurrence))
+            k = occ_map[position]
+            old_occ = occs[k]
+            if (
+                old_event.duration == new_event.duration
+                and old_event.resources is new_event.resources
+                and new_event.time_ref is not None
+            ):
+                if new_event.time_ref != old_occ.time_ref:
+                    changed.append(
+                        (
+                            k,
+                            Occurrence(
+                                event_ref=old_occ.event_ref,
+                                duration=old_occ.duration,
+                                time_ref=new_event.time_ref,
+                                resource_assignments=old_occ.resource_assignments,
+                            ),
+                        )
+                    )
+            else:
+                event_def = events_by_id[new_event.event_ref]
+                occurrence = resolve_occurrence(event_def, new_event)
+                if occurrence != old_occ:
+                    changed.append((k, occurrence))
         return changed
 
     def evaluate(self, candidate: Solution) -> NumbaTransaction:  # noqa: C901
+        self._freeze_active_tx()
         c = self._compiled
         changed = self._changed_occurrences(candidate)
         tx = NumbaTransaction(
@@ -1724,27 +2249,32 @@ class NumbaIncrementalEvaluator:
 
         n_chg = len(changed)
         if not res_or_dur_changed:
+            t_map = c.time_id_to_idx
+            occs = self._occurrences
+            occ_i32 = self._occ_i32
+            chg_k = self._chg_k
+            chg_old_t = self._chg_old_t
+            chg_new_t = self._chg_new_t
+            journal = tx.occurrence_journal
             for i, (k, new_occ) in enumerate(changed):
-                old_occ = self._occurrences[k]
-                tx.occurrence_journal.append((k, old_occ))
-                self._occurrences[k] = new_occ
-                self._chg_k[i] = k
-                self._chg_old_t[i] = self._occ_i32[_OCC_TIME, k]
-                self._chg_new_t[i] = (
-                    c.time_id_to_idx[new_occ.time_ref]
-                    if new_occ.time_ref is not None
-                    else -1
+                old_occ = occs[k]
+                journal.append((k, old_occ))
+                occs[k] = new_occ
+                chg_k[i] = k
+                chg_old_t[i] = occ_i32[_OCC_TIME, k]
+                chg_new_t[i] = (
+                    t_map[new_occ.time_ref] if new_occ.time_ref is not None else -1
                 )
             new_inf, new_obj, n_tx_pts = _apply_time_changes_and_rescore_njit(
-                self._chg_k,
-                self._chg_new_t,
+                chg_k,
+                chg_new_t,
                 n_chg,
                 self._infeasibility,
                 self._objective,
                 c.n_times,
                 c.pt_i32,
                 c.pt_weight_mult,
-                self._occ_i32,
+                occ_i32,
                 self._occ_res_offsets,
                 self._occ_res_i32,
                 self._occ_res_workloads,
@@ -1776,11 +2306,12 @@ class NumbaIncrementalEvaluator:
                 self._scratch_time,
             )
             tx.n_time_chg = n_chg
-            tx.time_chg_k = self._chg_k[:n_chg].copy()
-            tx.time_chg_old = self._chg_old_t[:n_chg].copy()
+            tx.time_chg_k = chg_k[:n_chg]
+            tx.time_chg_old = chg_old_t[:n_chg]
             tx.n_tx_pts = n_tx_pts
-            tx.tx_pt_idx = self._tx_pt_idx[:n_tx_pts].copy()
-            tx.tx_pt_old_cost = self._tx_pt_old_cost[:n_tx_pts].copy()
+            tx.tx_pt_idx = self._tx_pt_idx[:n_tx_pts]
+            tx.tx_pt_old_cost = self._tx_pt_old_cost[:n_tx_pts]
+            self._active_tx = tx
             self._infeasibility = new_inf
             self._objective = new_obj
             self._solution = candidate
@@ -1878,8 +2409,8 @@ class NumbaIncrementalEvaluator:
             )
 
         tx.n_time_chg = n_chg
-        tx.time_chg_k = self._chg_k[:n_chg].copy()
-        tx.time_chg_old = self._chg_old_t[:n_chg].copy()
+        tx.time_chg_k = self._chg_k[:n_chg]
+        tx.time_chg_old = self._chg_old_t[:n_chg]
 
         n_tx_pts = 0
         for di in range(n_dirty):
@@ -1926,11 +2457,70 @@ class NumbaIncrementalEvaluator:
                     self._objective += diff
 
         tx.n_tx_pts = n_tx_pts
-        tx.tx_pt_idx = self._tx_pt_idx[:n_tx_pts].copy()
-        tx.tx_pt_old_cost = self._tx_pt_old_cost[:n_tx_pts].copy()
+        tx.tx_pt_idx = self._tx_pt_idx[:n_tx_pts]
+        tx.tx_pt_old_cost = self._tx_pt_old_cost[:n_tx_pts]
+        self._active_tx = tx
         self._solution = candidate
         tx.cost = self.cost
         return tx
+
+    def evaluate_structural(self, candidate: Solution) -> NumbaTransaction:
+        """Score a candidate that changed structure (e.g. split_resize) without
+        mutating `self`, staging the rebuilt state for O(1) swap on accept."""
+        scratch = self._scratch_eval
+        if scratch is None:
+            scratch = NumbaIncrementalEvaluator(self._instance, candidate)
+            self._scratch_eval = scratch
+        else:
+            scratch.rebuild(candidate)
+        return NumbaTransaction(
+            cost=scratch.cost,
+            previous_solution=self._solution,
+            previous_infeasibility=self._infeasibility,
+            previous_objective=self._objective,
+            structural_target=scratch,
+        )
+
+    def _swap_state(self, other: NumbaIncrementalEvaluator) -> None:
+        attrs = (
+            "_solution",
+            "_occurrences",
+            "_n_occs",
+            "_ev_occs_offsets",
+            "_ev_occs_flat",
+            "_occ_of_solution_event",
+            "_occ_of_se_arr",
+            "_se_movable",
+            "_movable_indices",
+            "_se_movable_valid",
+            "_occ_i32",
+            "_occ_res_offsets",
+            "_occ_res_i32",
+            "_occ_res_workloads",
+            "_wl_res_occ_counts",
+            "_wl_res_occs",
+            "_busy",
+            "_point_cost",
+            "_dirty_stamp",
+            "_dirty_list",
+            "_chg_k",
+            "_chg_new_t",
+            "_chg_old_t",
+            "_clash_se_buf",
+            "_outer_dirty_stamp",
+            "_outer_d_st",
+            "_ruin_orig_k",
+            "_ruin_orig_t",
+            "_infeasibility",
+            "_objective",
+        )
+        for name in attrs:
+            a_val = getattr(self, name)
+            b_val = getattr(other, name)
+            setattr(self, name, b_val)
+            setattr(other, name, a_val)
+        self._active_tx = None
+        other._active_tx = None
 
     def _add_wl_occ(self, slot: int, k: int) -> None:
         cnt = int(self._wl_res_occ_counts[slot])
@@ -1958,6 +2548,10 @@ class NumbaIncrementalEvaluator:
     def accept(self, transaction: NumbaTransaction) -> None:
         if not transaction.open:
             raise ValueError("transaction is already finished")
+        if transaction.structural_target is not None:
+            self._swap_state(transaction.structural_target)
+        elif transaction is self._active_tx:
+            self._active_tx = None
         transaction.open = False
 
     def _rollback_resource_changes(  # noqa: C901
@@ -2017,6 +2611,9 @@ class NumbaIncrementalEvaluator:
     def rollback(self, transaction: NumbaTransaction) -> None:
         if not transaction.open:
             raise ValueError("transaction is already finished")
+        if transaction.structural_target is not None:
+            transaction.open = False
+            return
         c = self._compiled
         for k, occ in reversed(transaction.occurrence_journal):
             self._occurrences[k] = occ
@@ -2049,6 +2646,8 @@ class NumbaIncrementalEvaluator:
         self._solution = transaction.previous_solution
         self._infeasibility = transaction.previous_infeasibility
         self._objective = transaction.previous_objective
+        if transaction is self._active_tx:
+            self._active_tx = None
         transaction.open = False
 
     def probe(self, candidate: Solution) -> Cost:
@@ -2071,21 +2670,24 @@ class NumbaIncrementalEvaluator:
 
     # ------------------------------------------------- Batch Numba operations
 
-    def probe_best_time(
-        self, solution_event_index: int, candidate_time_ids: Sequence[str]
-    ) -> str:
-        """Returns the time_ref from `candidate_time_ids` minimizing total_cost
-        when `solution.events[solution_event_index]` is moved there (ties broken
-        by earliest entry, matching `_best_time_for_event`)."""
+    def _run_batch_probe(
+        self,
+        k: int,
+        cand_arr: NDArray[np.int32],
+        n_cands: int,
+        base_inf: int,
+        base_obj: int,
+        commit_best: bool,
+        outer_d_st: int,
+        n_outer_pts: int,
+    ) -> tuple[int, int, int, int, int]:
         c = self._compiled
-        k = self._occ_of_solution_event[solution_event_index]
-        t_map = c.time_id_to_idx
-        cand_arr = np.array([t_map[t] for t in candidate_time_ids], dtype=np.int32)
-        best_ci, _ = _batch_probe_times_njit(
+        return _batch_probe_times_njit(
             k,
             cand_arr,
-            self._infeasibility,
-            self._objective,
+            n_cands,
+            base_inf,
+            base_obj,
             c.n_times,
             c.pt_i32,
             c.pt_weight_mult,
@@ -2117,8 +2719,306 @@ class NumbaIncrementalEvaluator:
             self._dirty_list,
             self._res_seen_stamp,
             self._scratch_time,
+            self._pt_base_dev,
+            self._pt_base_aux,
+            self._pt_tg_off,
+            self._probe_tg_vals,
+            commit_best,
+            self._outer_dirty_stamp,
+            outer_d_st,
+            self._outer_tx_pt_idx,
+            self._outer_tx_pt_old_cost,
+            n_outer_pts,
+        )
+
+    def probe_best_time(
+        self, solution_event_index: int, candidate_time_ids: Sequence[str]
+    ) -> str:
+        """Returns the time_ref from `candidate_time_ids` minimizing total_cost
+        when `solution.events[solution_event_index]` is moved there (ties broken
+        by earliest entry, matching `_best_time_for_event`)."""
+        c = self._compiled
+        k = self._occ_of_solution_event[solution_event_index]
+        t_map = c.time_id_to_idx
+        n_cands = len(candidate_time_ids)
+        cand_buf = self._probe_cand_buf
+        for ci, t_id in enumerate(candidate_time_ids):
+            cand_buf[ci] = t_map[t_id]
+        best_ci, _, _, _, _ = self._run_batch_probe(
+            k,
+            cand_buf,
+            n_cands,
+            self._infeasibility,
+            self._objective,
+            False,
+            0,
+            0,
         )
         return candidate_time_ids[best_ci]
+
+    def probe_best_time_from_valid(
+        self,
+        solution_event_index: int,
+        rng: random.Random | None,
+        max_probe: int | None,
+    ) -> str:
+        """Fast path for `_best_time_for_event`: avoids building string lists."""
+        c = self._compiled
+        k = self._occ_of_solution_event[solution_event_index]
+        dur = int(self._occ_i32[_OCC_DUR, k])
+        valid_arr = c.valid_start_indices_by_dur[dur]
+        n_valid = int(valid_arr.shape[0])
+        if n_valid == 0:
+            ev_ref = self._solution.events[solution_event_index].event_ref
+            raise ValueError(f"event {ev_ref!r} has no valid start time")
+        if max_probe is not None and rng is not None and n_valid > max_probe:
+            sample_pos = rng.sample(range(n_valid), max_probe)
+            cand_buf = self._probe_cand_buf
+            for ci, pos in enumerate(sample_pos):
+                cand_buf[ci] = valid_arr[pos]
+            best_ci, _, _, _, _ = self._run_batch_probe(
+                k,
+                cand_buf,
+                max_probe,
+                self._infeasibility,
+                self._objective,
+                False,
+                0,
+                0,
+            )
+            return c.index.time_ids[int(cand_buf[best_ci])]
+        best_ci, _, _, _, _ = self._run_batch_probe(
+            k,
+            valid_arr,
+            n_valid,
+            self._infeasibility,
+            self._objective,
+            False,
+            0,
+            0,
+        )
+        return c.index.time_ids[int(valid_arr[best_ci])]
+
+    def ruin_and_recreate_solution(
+        self,
+        solution: Solution,
+        rng: random.Random,
+        max_probe: int | None,
+        ruin_fraction: float,
+        ruin_min: int,
+        ruin_max: int,
+    ) -> Solution:
+        """Execute `ruin_and_recreate` directly on internal Numba buffers with
+        O(k) journaled rollback, eliminating clone(), intermediate Solution
+        objects, and redundant commit() scans."""
+        if solution is not self._solution:
+            raise ValueError("solution mismatch")
+        movable = self._movable_indices
+        if not movable:
+            raise ValueError(
+                "cannot apply ruin-and-recreate: no solution event has a time to "
+                "reassign"
+            )
+
+        c = self._compiled
+        n_movable = len(movable)
+        ruin_target = max(ruin_min, round(n_movable * ruin_fraction))
+        k_ruin = min(n_movable, ruin_max, ruin_target)
+        ruined_indices = rng.sample(movable, k_ruin)
+
+        occ_map = self._occ_of_solution_event
+        occ_i32 = self._occ_i32
+        t_map = c.time_id_to_idx
+        valid_ids_by_dur = c.valid_start_ids_by_dur
+        valid_idx_by_dur = c.valid_start_indices_by_dur
+        events = solution.events
+
+        chg_k = self._chg_k
+        chg_new_t = self._chg_new_t
+        orig_k = self._ruin_orig_k
+        orig_t = self._ruin_orig_t
+
+        for m, se_i in enumerate(ruined_indices):
+            se = events[se_i]
+            assert se.duration is not None
+            cands = valid_ids_by_dur.get(se.duration)
+            if not cands:
+                raise ValueError(f"event {se.event_ref!r} has no valid start time")
+            t_ref = rng.choice(cands)
+            k_occ = occ_map[se_i]
+            chg_k[m] = k_occ
+            chg_new_t[m] = t_map[t_ref]
+            orig_k[m] = k_occ
+            orig_t[m] = occ_i32[_OCC_TIME, k_occ]
+
+        recreate_order = list(ruined_indices)
+        rng.shuffle(recreate_order)
+
+        saved_inf = self._infeasibility
+        saved_obj = self._objective
+
+        cur_inf, cur_obj, n_step_pts = _apply_time_changes_and_rescore_njit(
+            chg_k,
+            chg_new_t,
+            k_ruin,
+            saved_inf,
+            saved_obj,
+            c.n_times,
+            c.pt_i32,
+            c.pt_weight_mult,
+            occ_i32,
+            self._occ_res_offsets,
+            self._occ_res_i32,
+            self._occ_res_workloads,
+            c.ev_duration,
+            self._ev_occs_offsets,
+            self._ev_occs_flat,
+            c.ev_points_offsets,
+            c.ev_points_flat,
+            c.res_points_offsets,
+            c.res_points_flat,
+            self._busy,
+            self._point_cost,
+            c.wl_res_to_slot,
+            self._wl_res_occ_counts,
+            self._wl_res_occs,
+            c.static_csr_flat,
+            c.tg_times_offsets,
+            c.eg_members_offsets,
+            c.time_masks,
+            c.c_i32,
+            c.c_spread_i32,
+            c.c_res_masks,
+            c.pair_i32,
+            self._dirty_stamp,
+            self._dirty_list,
+            self._tx_pt_idx,
+            self._tx_pt_old_cost,
+            self._res_seen_stamp,
+            self._scratch_time,
+        )
+
+        self._outer_d_st += 1
+        outer_d_st = self._outer_d_st
+        outer_stamp = self._outer_dirty_stamp
+        outer_idx = self._outer_tx_pt_idx
+        outer_old = self._outer_tx_pt_old_cost
+        if n_step_pts > 0:
+            pts_slice = self._tx_pt_idx[:n_step_pts]
+            outer_stamp[pts_slice] = outer_d_st
+            outer_idx[:n_step_pts] = pts_slice
+            outer_old[:n_step_pts] = self._tx_pt_old_cost[:n_step_pts]
+        n_outer_pts = n_step_pts
+
+        cand_buf = self._probe_cand_buf
+        for se_i in recreate_order:
+            k_occ = occ_map[se_i]
+            dur = int(occ_i32[_OCC_DUR, k_occ])
+            valid_arr = valid_idx_by_dur[dur]
+            n_valid = int(valid_arr.shape[0])
+            if max_probe is not None and n_valid > max_probe:
+                sample_pos = rng.sample(range(n_valid), max_probe)
+                for ci, pos in enumerate(sample_pos):
+                    cand_buf[ci] = valid_arr[pos]
+                _, _, cur_inf, cur_obj, n_outer_pts = self._run_batch_probe(
+                    k_occ,
+                    cand_buf,
+                    max_probe,
+                    cur_inf,
+                    cur_obj,
+                    True,
+                    outer_d_st,
+                    n_outer_pts,
+                )
+            else:
+                _, _, cur_inf, cur_obj, n_outer_pts = self._run_batch_probe(
+                    k_occ,
+                    valid_arr,
+                    n_valid,
+                    cur_inf,
+                    cur_obj,
+                    True,
+                    outer_d_st,
+                    n_outer_pts,
+                )
+
+        time_ids = c.index.time_ids
+        new_events = list(events)
+        for m, se_i in enumerate(ruined_indices):
+            final_t_idx = int(occ_i32[_OCC_TIME, orig_k[m]])
+            new_events[se_i] = replace(new_events[se_i], time_ref=time_ids[final_t_idx])
+
+        _rollback_time_changes_njit(
+            orig_k,
+            orig_t,
+            k_ruin,
+            c.n_times,
+            occ_i32,
+            self._occ_res_offsets,
+            self._occ_res_i32,
+            self._busy,
+            self._point_cost,
+            outer_idx,
+            outer_old,
+            n_outer_pts,
+        )
+        self._infeasibility = saved_inf
+        self._objective = saved_obj
+        return replace(solution, events=new_events)
+
+    def repair_clash_best_time(
+        self,
+        solution_event_index: int,
+        rng: random.Random,
+        max_probe: int | None,
+    ) -> str:
+        """Combined min-clash filtering + total-cost tie-breaking in int32."""
+        c = self._compiled
+        k = self._occ_of_solution_event[solution_event_index]
+        dur = int(self._occ_i32[_OCC_DUR, k])
+        valid_arr = c.valid_start_indices_by_dur[dur]
+        if valid_arr.shape[0] == 0:
+            ev_ref = self._solution.events[solution_event_index].event_ref
+            raise ValueError(f"event {ev_ref!r} has no valid start time")
+        n_best = _min_clash_candidates_njit(
+            k,
+            valid_arr,
+            c.n_times,
+            self._occ_i32,
+            self._occ_res_offsets,
+            self._occ_res_i32,
+            c.watched_res_mask,
+            self._busy,
+            self._clash_time_buf,
+        )
+        best_buf = self._clash_time_buf
+        if max_probe is not None and n_best > max_probe:
+            sample_pos = rng.sample(range(n_best), max_probe)
+            cand_buf = self._probe_cand_buf
+            for ci, pos in enumerate(sample_pos):
+                cand_buf[ci] = best_buf[pos]
+            best_ci, _, _, _, _ = self._run_batch_probe(
+                k,
+                cand_buf,
+                max_probe,
+                self._infeasibility,
+                self._objective,
+                False,
+                0,
+                0,
+            )
+            return c.index.time_ids[int(cand_buf[best_ci])]
+        best_ci, _, _, _, _ = self._run_batch_probe(
+            k,
+            best_buf,
+            n_best,
+            self._infeasibility,
+            self._objective,
+            False,
+            0,
+            0,
+        )
+        return c.index.time_ids[int(best_buf[best_ci])]
 
     def has_watched_resources(self) -> bool:
         return bool(np.any(self._compiled.watched_res_mask))
@@ -2129,6 +3029,8 @@ class NumbaIncrementalEvaluator:
         other._instance = self._instance
         other._compiled = c
         other._index = self._index
+        other._active_tx = None
+        other._scratch_eval = None
         other._solution = self._solution
         other._occurrences = list(self._occurrences)
         other._n_occs = self._n_occs
@@ -2137,6 +3039,7 @@ class NumbaIncrementalEvaluator:
         other._occ_of_solution_event = self._occ_of_solution_event
         other._occ_of_se_arr = self._occ_of_se_arr
         other._se_movable = self._se_movable
+        other._movable_indices = self._movable_indices
         other._se_movable_valid = self._se_movable_valid
         other._viol_c_buf = np.zeros(max(1, c.n_constraints), dtype=np.uint8)
         other._viol_ev_buf = np.zeros(max(1, c.n_events), dtype=np.uint8)
@@ -2168,6 +3071,17 @@ class NumbaIncrementalEvaluator:
             max(1, len(self._solution.events)), dtype=np.int32
         )
         other._clash_time_buf = np.empty(max(1, c.n_times), dtype=np.int32)
+        other._pt_base_dev = np.zeros(max(1, c.n_points), dtype=np.int64)
+        other._pt_base_aux = np.zeros(max(1, c.n_points), dtype=np.int32)
+        other._pt_tg_off = np.zeros(max(1, c.n_points), dtype=np.int32)
+        other._probe_tg_vals = np.zeros(c.probe_tg_buf_size, dtype=np.int32)
+        other._probe_cand_buf = np.empty(max(1, c.n_times), dtype=np.int32)
+        other._outer_dirty_stamp = np.zeros(max(1, c.n_points), dtype=np.int32)
+        other._outer_d_st = 0
+        other._outer_tx_pt_idx = np.empty(max(1, c.n_points), dtype=np.int32)
+        other._outer_tx_pt_old_cost = np.empty(max(1, c.n_points), dtype=np.int64)
+        other._ruin_orig_k = np.empty(max(1, self._n_occs), dtype=np.int32)
+        other._ruin_orig_t = np.empty(max(1, self._n_occs), dtype=np.int32)
         return other
 
     def clashing_solution_indices(self) -> list[int]:
@@ -2185,7 +3099,8 @@ class NumbaIncrementalEvaluator:
             self._busy,
             self._clash_se_buf,
         )
-        return [int(x) for x in self._clash_se_buf[:n_out]]
+        result: list[int] = self._clash_se_buf[:n_out].tolist()
+        return result
 
     def min_clash_time_ids(
         self, solution_event_index: int, candidate_time_ids: Sequence[str]
@@ -2193,10 +3108,13 @@ class NumbaIncrementalEvaluator:
         c = self._compiled
         k = self._occ_of_solution_event[solution_event_index]
         t_map = c.time_id_to_idx
-        cand_arr = np.array([t_map[t] for t in candidate_time_ids], dtype=np.int32)
+        n_cands = len(candidate_time_ids)
+        cand_buf = self._probe_cand_buf
+        for ci, t_id in enumerate(candidate_time_ids):
+            cand_buf[ci] = t_map[t_id]
         n_best = _min_clash_candidates_njit(
             k,
-            cand_arr,
+            cand_buf[:n_cands],
             c.n_times,
             self._occ_i32,
             self._occ_res_offsets,
@@ -2207,7 +3125,6 @@ class NumbaIncrementalEvaluator:
         )
         time_ids = c.index.time_ids
         return [time_ids[int(t_i)] for t_i in self._clash_time_buf[:n_best]]
-
 
     def movable_violating_indices(self) -> list[int]:
         c = self._compiled
@@ -2232,7 +3149,8 @@ class NumbaIncrementalEvaluator:
             self._viol_res_buf,
             self._clash_se_buf,
         )
-        return [int(x) for x in self._clash_se_buf[:n_out]]
+        result: list[int] = self._clash_se_buf[:n_out].tolist()
+        return result
 
 
 def warmup_numba() -> None:

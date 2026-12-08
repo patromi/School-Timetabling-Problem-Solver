@@ -98,6 +98,18 @@ def _best_time_for_event(
     # --strict, and turns a latent None into a clear error instead of a
     # TypeError inside valid_start_time_ids if it's ever violated.
     assert event.duration is not None, f"event {event.event_ref!r} has no duration"
+
+    scorer = (
+        evaluator if evaluator is not None else IncrementalEvaluator(instance, solution)
+    )
+    probe_valid_fn = getattr(scorer, "probe_best_time_from_valid", None)
+    scorer_sol: object = getattr(scorer, "solution", None)
+    if callable(probe_valid_fn) and scorer_sol is solution:
+        best_time: str = probe_valid_fn(index, rng, max_probe)
+        new_events = list(solution.events)
+        new_events[index] = replace(event, time_ref=best_time)
+        return replace(solution, events=new_events)
+
     candidates = list(valid_start_time_ids(instance, event.duration))
     if not candidates:
         raise ValueError(f"event {event.event_ref!r} has no valid start time")
@@ -105,9 +117,6 @@ def _best_time_for_event(
     if max_probe is not None and rng is not None and len(candidates) > max_probe:
         candidates = rng.sample(candidates, max_probe)
 
-    scorer = (
-        evaluator if evaluator is not None else IncrementalEvaluator(instance, solution)
-    )
     probe_best_time = getattr(scorer, "probe_best_time", None)
     if callable(probe_best_time):
         best_time = probe_best_time(index, candidates)
@@ -183,8 +192,8 @@ def kempe_chain(solution: Solution, instance: Instance, rng: random.Random) -> S
 def large_perturbation(
     solution: Solution, instance: Instance, rng: random.Random
 ) -> Solution:
-    """Thin wrapper around moves.large_perturbation_move, adapted to the
-    pool's apply(solution, instance, rng) argument order. Raises
+    """Thin wrapper around moves.large_perturbation_move, adapted to the pool's
+    apply(solution, instance, rng) argument order. Raises
     ValueError (via large_perturbation_move) if the solution has no
     movable event to perturb, or a chosen event has no valid start time."""
     return large_perturbation_move(instance, solution, rng)
@@ -193,8 +202,8 @@ def large_perturbation(
 def small_perturbation(
     solution: Solution, instance: Instance, rng: random.Random
 ) -> Solution:
-    """Thin wrapper around moves.small_perturbation_move, adapted to the
-    pool's apply(solution, instance, rng) argument order."""
+    """Thin wrapper around moves.small_perturbation_move, adapted to the pool's
+    apply(solution, instance, rng) argument order."""
     return small_perturbation_move(instance, solution, rng)
 
 
@@ -222,6 +231,19 @@ def ruin_and_recreate(
     move can't -- at the cost of being far more expensive per call (O(k)
     full evaluations across every valid time, for each of k ruined
     events)."""
+    fast_ruin = getattr(evaluator, "ruin_and_recreate_solution", None)
+    eval_sol: object = getattr(evaluator, "solution", None)
+    if callable(fast_ruin) and eval_sol is solution:
+        result: Solution = fast_ruin(
+            solution,
+            rng,
+            max_probe,
+            _RUIN_FRACTION,
+            _RUIN_MIN_EVENTS,
+            _RUIN_MAX_EVENTS,
+        )
+        return result
+
     movable = [
         i
         for i, se in enumerate(solution.events)
@@ -434,7 +456,7 @@ def _cheapest_time(
     return best_solution
 
 
-def repair_clash(
+def repair_clash(  # noqa: C901
     solution: Solution,
     instance: Instance,
     rng: random.Random,
@@ -457,8 +479,27 @@ def repair_clash(
     Raises ValueError if no Required AvoidClashesConstraint exists or no
     movable event takes part in a clash."""
     clashing_fn = getattr(evaluator, "clashing_solution_indices", None)
-    min_clash_fn = getattr(evaluator, "min_clash_time_ids", None)
+    repair_clash_fn = getattr(evaluator, "repair_clash_best_time", None)
     has_watched_fn = getattr(evaluator, "has_watched_resources", None)
+    eval_sol: object = getattr(evaluator, "solution", None)
+    if (
+        callable(clashing_fn)
+        and callable(repair_clash_fn)
+        and callable(has_watched_fn)
+        and eval_sol is solution
+    ):
+        if not has_watched_fn():
+            raise ValueError("the instance has no Required AvoidClashesConstraint")
+        clashing: list[int] = clashing_fn()
+        if not clashing:
+            raise ValueError("no movable event takes part in a clash")
+        index: int = rng.choice(clashing)
+        best_time: str = repair_clash_fn(index, rng, max_probe)
+        new_events = list(solution.events)
+        new_events[index] = replace(new_events[index], time_ref=best_time)
+        return replace(solution, events=new_events)
+
+    min_clash_fn = getattr(evaluator, "min_clash_time_ids", None)
     if callable(clashing_fn) and callable(min_clash_fn) and callable(has_watched_fn):
         if not has_watched_fn():
             raise ValueError("the instance has no Required AvoidClashesConstraint")
@@ -604,9 +645,7 @@ MANUAL_HEURISTICS: list[Heuristic] = [
 ]
 
 
-def _noop_apply(
-    solution: Solution, instance: Instance, rng: random.Random
-) -> Solution:
+def _noop_apply(solution: Solution, instance: Instance, rng: random.Random) -> Solution:
     raise ValueError("noop heuristic — llm-only mode has no manual operators")
 
 
