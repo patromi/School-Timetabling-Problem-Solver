@@ -264,6 +264,21 @@ Module responsibilities inside `src/`:
 - `construct.py` — greedy initial-solution builder; fills every unassigned time/resource slot arbitrarily but
   structurally validly (respects `SplitEventsConstraint` bounds, resource types, non-overflowing time spans).
   An event longer than any day is split into pieces that have a valid start (ZA-LW-09, ZA-WD-09).
+  In an instance with no `SplitEventsConstraint` at all, an event covered by a `SpreadEventsConstraint`
+  goes into one-period pieces (08.12.2026; of the 25 instances this changes only ZA-WD-09). In whole
+  pieces no ZA-WD-09 class fits its 6×7 week, so every run kept ≥ 42 clashes; results on ZA-WD-09 from
+  before this change are bounded by that and not comparable.
+  `linked_event_groups` lists the LinkEvents groups (members in instance order: the group lookup is a
+  set, and its order would make runs irreproducible). Both constructors start the k-th piece of every
+  event in a group on the same time (`build_greedy` places such pieces as one unit), and the
+  `linked_move` heuristic moves them together (08.12.2026). On ZA-WD-09 LinkEvents was 91% of the soft
+  cost; GR-H1-97/GR-P3-10/GR-PA-08 have it as a Required constraint, so results there change too.
+  A `Heuristic` with `applicable` set is left out of the pool by `run_lahc` on instances where it is
+  false, so instances without LinkEvents keep exactly their pool, construction and results.
+  Also link-aware since then: `move_best` moves a piece together with its partners lined up on the same
+  time (`_aligned_partners`), and `kempe_chain` couples soft LinkEvents too (before: Required only).
+  `split_resize` is left out where no event can be split in more than one way (`_has_resizable_event`;
+  in scope: GR-H1-97, GR-P3-10, GR-PA-08, ZA-WD-09), where it only raised or scattered pieces.
 - `moves.py` — local-search moves (`time_reassign_move`, `time_swap_move`, `resource_reassign_move`) used by
   LAHC. Each returns a *new* `Solution` built via `dataclasses.replace` + structural sharing rather than a deep
   copy — deep-copying the whole solution was profiled as a major hot spot on large instances.

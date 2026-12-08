@@ -30,6 +30,7 @@ def _get_split_helpers() -> tuple:  # type: ignore[type-arg]
 
     return _split_duration_bounds, _split_durations
 
+
 # time_swap_move retries up to _MAX_SWAP_ATTEMPTS random pairs looking for one where
 # swapping keeps BOTH events in a valid span, rather than enumerating all O(n²) pairs.
 _MAX_SWAP_ATTEMPTS = 20
@@ -228,9 +229,11 @@ def _build_unavailable_by_slot(
 
 
 def _build_linked_events(instance: Instance) -> dict[str, frozenset[str]]:
+    # Required and soft LinkEvents alike (soft since 08.12.2026: on ZA-WD-09
+    # the soft links were 91% of the cost and the chain kept breaking them).
     linked: dict[str, set[str]] = {}
     for c in instance.constraints:
-        if c.type != "LinkEventsConstraint" or not c.required:
+        if c.type != "LinkEventsConstraint":
             continue
         for group_ref in c.applies_to.event_groups:
             members = _event_group_members(instance, group_ref)
@@ -591,9 +594,7 @@ def _candidate_targets(board: _KempeBoard, seed_i: int) -> list[int]:
     ]
 
 
-def _pick_defect_kempe_chain(
-    board: _KempeBoard, rng: random.Random
-) -> Solution | None:
+def _pick_defect_kempe_chain(board: _KempeBoard, rng: random.Random) -> Solution | None:
     seeds = list(board.violating_seeds)
     rng.shuffle(seeds)
     neutral: tuple[set[int], set[int], int, int] | None = None
@@ -682,7 +683,7 @@ def kempe_chain_move(
     conflicting events on opposite sides (W1 <-> W2) across their full
     multi-period spans, so two events clashing inside W1 are never merged into
     the same side by a direct intra-slot edge. Events coupled at the same
-    slot by a Required LinkEventsConstraint move together on the same side.
+    slot by a LinkEventsConstraint move together on the same side.
 
     When hard resource clashes, unavailable-time violations, or PreferTimes
     violations exist, seeds the chain on a violating event (with probability
@@ -860,4 +861,3 @@ def large_perturbation_move(
             raise ValueError(f"event {se.event_ref!r} has no valid start time")
         new_events[i] = replace(se, time_ref=rng.choice(candidates))
     return replace(solution, events=new_events)
-

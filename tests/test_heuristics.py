@@ -45,7 +45,7 @@ def _snapshot(solution: Solution) -> list:
 
 @pytest.mark.parametrize(
     "heuristic",
-    [h for h in MANUAL_HEURISTICS if h.incremental_safe],
+    [h for h in MANUAL_HEURISTICS if h.incremental_safe and h.applicable is None],
     ids=lambda h: h.id,
 )
 def test_heuristic_preserves_events_and_does_not_mutate_input(
@@ -411,7 +411,7 @@ from src.incremental import IncrementalEvaluator, StructuralChangeError
 
 @pytest.mark.parametrize(
     "heuristic",
-    [h for h in MANUAL_HEURISTICS if h.incremental_safe],
+    [h for h in MANUAL_HEURISTICS if h.incremental_safe and h.applicable is None],
     ids=lambda h: h.id,
 )
 def test_heuristic_incremental_safety(heuristic: Heuristic) -> None:
@@ -567,7 +567,11 @@ def test_repair_clash_never_increases_clashes_on_a_real_instance() -> None:
 
 @pytest.mark.parametrize(
     "heuristic",
-    [h for h in MANUAL_HEURISTICS if h.apply_with_evaluator is not None],
+    [
+        h
+        for h in MANUAL_HEURISTICS
+        if h.apply_with_evaluator is not None and h.applicable is None
+    ],
     ids=lambda h: h.id,
 )
 def test_evaluator_path_matches_apply_and_leaves_the_evaluator_unchanged(
@@ -597,3 +601,160 @@ def test_evaluator_path_matches_apply_and_leaves_the_evaluator_unchanged(
         assert evaluator.cost == cost_before, f"seed={seed}: evaluator moved"
         checked += 1
     assert checked > 0
+
+
+# Two days of three periods; classes C1 and C2. E1 (C1) and E2 (C2) form a
+# LinkEvents group; E3 (C1) is unlinked. Heuristics with an `applicable`
+# test (linked_move) are covered here, not by the pool-wide tests above,
+# whose fixtures have no LinkEvents.
+LINKED_ARCHIVE = """<HighSchoolTimetableArchive>
+  <Instances>
+    <Instance Id="I1">
+      <MetaData><Name>Test</Name></MetaData>
+      <Times>
+        <TimeGroups>
+          <Day Id="D1"><Name>D1</Name></Day><Day Id="D2"><Name>D2</Name></Day>
+        </TimeGroups>
+        <Time Id="A1"><Name>A1</Name><Day Reference="D1"/></Time>
+        <Time Id="A2"><Name>A2</Name><Day Reference="D1"/></Time>
+        <Time Id="A3"><Name>A3</Name><Day Reference="D1"/></Time>
+        <Time Id="B1"><Name>B1</Name><Day Reference="D2"/></Time>
+        <Time Id="B2"><Name>B2</Name><Day Reference="D2"/></Time>
+        <Time Id="B3"><Name>B3</Name><Day Reference="D2"/></Time>
+      </Times>
+      <Resources>
+        <ResourceTypes><ResourceType Id="Class"><Name>Class</Name></ResourceType></ResourceTypes>
+        <ResourceGroups></ResourceGroups>
+        <Resource Id="C1"><Name>C1</Name><ResourceType Reference="Class"/></Resource>
+        <Resource Id="C2"><Name>C2</Name><ResourceType Reference="Class"/></Resource>
+      </Resources>
+      <Events>
+        <EventGroups><EventGroup Id="L1"><Name>L1</Name></EventGroup></EventGroups>
+        <Event Id="E1"><Name>E1</Name><Duration>2</Duration>
+          <Resources><Resource Reference="C1"><Role>c</Role></Resource></Resources>
+          <EventGroups><EventGroup Reference="L1"/></EventGroups></Event>
+        <Event Id="E2"><Name>E2</Name><Duration>2</Duration>
+          <Resources><Resource Reference="C2"><Role>c</Role></Resource></Resources>
+          <EventGroups><EventGroup Reference="L1"/></EventGroups></Event>
+        <Event Id="E3"><Name>E3</Name><Duration>1</Duration>
+          <Resources><Resource Reference="C1"><Role>c</Role></Resource></Resources></Event>
+      </Events>
+      <Constraints>
+        <LinkEventsConstraint Id="LE1">
+          <Name>Link</Name><Required>false</Required><Weight>1</Weight>
+          <CostFunction>Linear</CostFunction>
+          <AppliesTo><EventGroups><EventGroup Reference="L1"/></EventGroups></AppliesTo>
+        </LinkEventsConstraint>
+        <AvoidClashesConstraint Id="AC1">
+          <Name>Clash</Name><Required>true</Required><Weight>1</Weight>
+          <CostFunction>Linear</CostFunction>
+          <AppliesTo><Resources><Resource Reference="C1"/><Resource Reference="C2"/></Resources></AppliesTo>
+        </AvoidClashesConstraint>
+      </Constraints>
+    </Instance>
+  </Instances>
+</HighSchoolTimetableArchive>"""
+
+
+def _linked_instance() -> Instance:
+    return parse_archive(LINKED_ARCHIVE)[0]
+
+
+def _times(solution: Solution, event_ref: str) -> list[str | None]:
+    return [se.time_ref for se in solution.events if se.event_ref == event_ref]
+
+
+def _unlinked(instance: Instance) -> Solution:
+    """E1 and E2 on different times: LinkEvents costs 4."""
+    events = [
+        SolutionEvent(event_ref="E1", time_ref="A1", duration=2),
+        SolutionEvent(event_ref="E2", time_ref="B1", duration=2),
+        SolutionEvent(event_ref="E3", time_ref="B3", duration=1),
+    ]
+    return Solution(instance_ref=instance.id, events=events)
+
+
+def test_linked_event_groups_lists_the_link_group_in_instance_order() -> None:
+    from src.construct import linked_event_groups
+
+    assert linked_event_groups(_linked_instance()) == [["E1", "E2"]]
+    sudoku, _ = _sudoku_solution()
+    assert linked_event_groups(sudoku) == []
+
+
+def test_constructors_start_linked_events_on_the_same_times() -> None:
+    from src.construct import build_greedy
+
+    instance = _linked_instance()
+    for seed in range(10):
+        for build in (build_initial, build_greedy):
+            solution = build(instance, random.Random(seed))
+            assert _times(solution, "E1") == _times(solution, "E2"), build.__name__
+
+
+def test_linked_move_moves_the_group_together_and_keeps_the_input() -> None:
+    from src.heuristics import linked_move
+
+    instance = _linked_instance()
+    solution = _unlinked(instance)
+    before = _snapshot(solution)
+    for seed in range(10):
+        moved = linked_move(solution, instance, random.Random(seed))
+        assert _snapshot(solution) == before
+        assert sorted((se.event_ref, se.duration) for se in moved.events) == sorted(
+            (se.event_ref, se.duration) for se in solution.events
+        )
+        assert _times(moved, "E1") == _times(moved, "E2")
+        assert _times(moved, "E3") == ["B3"]
+        assert total_cost(instance, moved) < total_cost(instance, solution)
+
+
+def test_linked_move_is_incremental_safe_and_its_evaluator_path_matches() -> None:
+    from src.incremental import IncrementalEvaluator
+
+    heuristic = next(h for h in MANUAL_HEURISTICS if h.id == "linked_move")
+    instance = _linked_instance()
+    solution = _unlinked(instance)
+    evaluator = IncrementalEvaluator(instance, solution)
+    cost_before = evaluator.cost
+    assert heuristic.apply_with_evaluator is not None
+    for seed in range(10):
+        expected = heuristic.apply(solution, instance, random.Random(seed))
+        got = heuristic.apply_with_evaluator(
+            solution, instance, random.Random(seed), evaluator
+        )
+        assert _snapshot(got) == _snapshot(expected)
+        assert evaluator.cost == cost_before
+        probe = IncrementalEvaluator(instance, solution).probe(expected)
+        assert probe.as_scalar() == total_cost(instance, expected)
+
+
+def test_linked_move_is_left_out_of_the_pool_without_link_groups() -> None:
+    heuristic = next(h for h in MANUAL_HEURISTICS if h.id == "linked_move")
+    assert heuristic.applicable is not None
+    sudoku, _ = _sudoku_solution()
+    assert not heuristic.applicable(sudoku)
+    assert heuristic.applicable(_linked_instance())
+
+
+def test_move_best_moves_a_lined_up_linked_piece_with_its_partners() -> None:
+    instance = _linked_instance()
+    events = [
+        SolutionEvent(event_ref="E1", time_ref="A1", duration=2),
+        SolutionEvent(event_ref="E2", time_ref="A1", duration=2),
+        SolutionEvent(event_ref="E3", time_ref="A2", duration=1),  # clashes with E1
+    ]
+    solution = Solution(instance_ref=instance.id, events=events)
+    for seed in range(20):
+        moved = move_best(solution, instance, random.Random(seed))
+        assert _times(moved, "E1") == _times(moved, "E2"), f"seed={seed}"
+
+
+def test_split_resize_is_left_out_where_no_event_can_be_split_differently() -> None:
+    heuristic = next(h for h in MANUAL_HEURISTICS if h.id == "split_resize")
+    assert heuristic.applicable is not None
+    assert heuristic.applicable(_linked_instance())  # duration 2, bounds (1, 2)
+    single_periods = parse_archive(
+        LINKED_ARCHIVE.replace("<Duration>2</Duration>", "<Duration>1</Duration>")
+    )[0]
+    assert not heuristic.applicable(single_periods)
