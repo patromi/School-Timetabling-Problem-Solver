@@ -243,6 +243,7 @@ def _make_acceptance(
     selector_name: str = "",
     reheat: str = "remaining",
     untuned_sa: bool = False,
+    salex_p0_hard: float | None = None,
 ) -> "AcceptanceCriterion":
     from src.acceptance import (
         AutoSAAcceptance,
@@ -253,11 +254,14 @@ def _make_acceptance(
     if acceptance_name == "sa-lex":
         # PR #92: two-mode SA on the (hard, soft) pair, temperatures
         # calibrated from the neighbourhood (run_lahc calls calibrate)
-        return LexicographicSAAcceptance(
-            time_budget=time_limit,
-            iteration_budget=iteration_budget,
-            reheat=reheat,
-        )
+        kwargs: dict[str, object] = {
+            "time_budget": time_limit,
+            "iteration_budget": iteration_budget,
+            "reheat": reheat,
+        }
+        if salex_p0_hard is not None:
+            kwargs["p0_hard"] = salex_p0_hard
+        return LexicographicSAAcceptance(**kwargs)  # type: ignore[arg-type]
     if acceptance_name == "lahc-L10":
         return LAHCAcceptance(10)
     if acceptance_name == "lahc-L100":
@@ -301,6 +305,7 @@ def _run_one(
     untuned_sa: bool = False,
     llm_op: str = "none",
     tuned: dict[str, Any] | None = None,
+    salex_p0_hard: float | None = None,
 ) -> RunResult:
     """Run one solver configuration. Imports inside so ProcessPoolExecutor
     can spawn cleanly without pickling the module-level state.
@@ -369,6 +374,7 @@ def _run_one(
             selector_name,
             reheat,
             untuned_sa,
+            salex_p0_hard,
         )
 
     llm_enabled = llm_variant != "none"
@@ -636,6 +642,17 @@ def main() -> None:
         help=(
             "Acceptance criteria: sa lahc sa-lex (default: sa; sa-lex = two-mode "
             "lexicographic SA of PR #92; lahc is historical)"
+        ),
+    )
+    parser.add_argument(
+        "--sa-lex-p0-hard",
+        type=float,
+        default=None,
+        dest="salex_p0_hard",
+        help=(
+            "Nadpisuje p0_hard w LexicographicSAAcceptance (sa-lex). "
+            "Domyślnie None = wartość z klasy (0.25). "
+            "Użyj np. 0.40 dla instancji z bardzo wysoką gęstością kolizji."
         ),
     )
     parser.add_argument("--seeds", nargs="+", type=int, default=DEFAULT_SEEDS)
@@ -909,6 +926,7 @@ def main() -> None:
                 args.untuned_sa,
                 llm_op,
                 tuned_configs.get(sel),
+                args.salex_p0_hard,
             ): (inst, sel, acc, seed, llm, llm_op)
             for inst, sel, acc, seed, llm, llm_op in jobs
         }
