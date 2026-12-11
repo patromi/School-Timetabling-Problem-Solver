@@ -21,7 +21,7 @@
 #SBATCH -p obl
 #SBATCH --exclusive
 #SBATCH --mem 0
-#SBATCH -t 4:00:00
+#SBATCH -t 1:30:00
 #SBATCH -o slurm_diagnose_br_sm_%j.out
 #SBATCH -e slurm_diagnose_br_sm_%j.err
 
@@ -32,8 +32,8 @@ INSTANCE="BR-SM-00"
 SEEDS="${EXP_SEEDS:-$(seq -s' ' 0 29)}"
 ITERS="${EXP_ITERS:-300000}"
 
-# 4 warianty sekwencyjnie, każdy 30 seedów równolegle.
-# 256 wątków → 30 procesów (tyle co seedów) + rezerwa na OS.
+# 4 warianty × 30 seedów = 120 przebiegów równolegle.
+# 256 wątków → 30 procesów na wariant, 4 warianty jednocześnie = 120 procesów.
 WORKERS="${EXP_WORKERS:-30}"
 
 OUT="$PROJ/data/results/diagnose_br_sm"
@@ -61,12 +61,10 @@ if head -c 200 data/xhstt2014/XHSTT-2014.xml | grep -q "git-lfs"; then
     exit 1
 fi
 
-# run NAZWA [argumenty experiments.py...]
-run() {
+# run NAZWA [argumenty experiments.py...] — uruchamia w tle, zwraca PID
+run_bg() {
     local name="$1"
     shift
-    echo ""
-    echo "────── $name — start $(date +%H:%M) ──────"
     mkdir -p "$LOGS/$name"
     uv run python experiments.py \
         --instances $INSTANCE \
@@ -79,24 +77,42 @@ run() {
         --log-dir "$LOGS/$name" \
         --output "$OUT/${name}.csv" \
         --resume \
-        "$@"
-    echo "────── $name — koniec $(date +%H:%M) ──────"
+        "$@" \
+        > "$OUT/${name}.log" 2>&1 &
+    echo $!
 }
 
-# baseline: domyślne p0_hard=0.25, repair_clash wyłączony
-run "baseline" --exclude-heuristic repair_clash
+echo "Uruchamiam 4 warianty równolegle (łącznie 120 przebiegów na 256 wątkach)..."
+echo ""
 
-# repair: domyślne p0_hard=0.25, repair_clash w puli
-run "repair"
+pid_baseline=$(run_bg "baseline" --exclude-heuristic repair_clash)
+pid_repair=$(run_bg "repair")
+pid_hot=$(run_bg "hot" --sa-lex-p0-hard 0.40 --exclude-heuristic repair_clash)
+pid_hot_repair=$(run_bg "hot_repair" --sa-lex-p0-hard 0.40)
 
-# hot: p0_hard=0.40 (Kirkpatrick), repair_clash wyłączony
-run "hot" --sa-lex-p0-hard 0.40 --exclude-heuristic repair_clash
+echo "  baseline   PID=$pid_baseline"
+echo "  repair     PID=$pid_repair"
+echo "  hot        PID=$pid_hot"
+echo "  hot_repair PID=$pid_hot_repair"
+echo ""
+echo "Start: $(date)"
 
-# hot_repair: p0_hard=0.40, repair_clash w puli
-run "hot_repair" --sa-lex-p0-hard 0.40
+# Czekaj na wszystkie i zbierz kody wyjścia
+rc=0
+for pid_name in "$pid_baseline:baseline" "$pid_repair:repair" "$pid_hot:hot" "$pid_hot_repair:hot_repair"; do
+    pid="${pid_name%%:*}"
+    name="${pid_name##*:}"
+    if wait "$pid"; then
+        echo "  ✓ $name — zakończony $(date +%H:%M)"
+    else
+        echo "  ✗ $name — BŁĄD (kod $?) $(date +%H:%M)" >&2
+        rc=1
+    fi
+done
 
 echo ""
 echo "=== Zakończono $(date) ==="
+[[ $rc -ne 0 ]] && echo "UWAGA: co najmniej jeden wariant zakończył się błędem." >&2
 echo "CSV: $OUT/"
 echo ""
 
