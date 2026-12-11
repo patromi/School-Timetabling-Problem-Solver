@@ -21,7 +21,7 @@
 #SBATCH -p obl
 #SBATCH --exclusive
 #SBATCH --mem 0
-#SBATCH -t 2:00:00
+#SBATCH -t 4:00:00
 #SBATCH -o slurm_diagnose_br_sm_%j.out
 #SBATCH -e slurm_diagnose_br_sm_%j.err
 
