@@ -244,6 +244,7 @@ def _make_acceptance(
     reheat: str = "remaining",
     untuned_sa: bool = False,
     salex_p0_hard: float | None = None,
+    salex_p0_soft: float | None = None,
 ) -> "AcceptanceCriterion":
     from src.acceptance import (
         AutoSAAcceptance,
@@ -261,6 +262,8 @@ def _make_acceptance(
         }
         if salex_p0_hard is not None:
             kwargs["p0_hard"] = salex_p0_hard
+        if salex_p0_soft is not None:
+            kwargs["p0_soft"] = salex_p0_soft
         return LexicographicSAAcceptance(**kwargs)  # type: ignore[arg-type]
     if acceptance_name == "lahc-L10":
         return LAHCAcceptance(10)
@@ -306,6 +309,7 @@ def _run_one(
     llm_op: str = "none",
     tuned: dict[str, Any] | None = None,
     salex_p0_hard: float | None = None,
+    salex_p0_soft: float | None = None,
 ) -> RunResult:
     """Run one solver configuration. Imports inside so ProcessPoolExecutor
     can spawn cleanly without pickling the module-level state.
@@ -375,6 +379,7 @@ def _run_one(
             reheat,
             untuned_sa,
             salex_p0_hard,
+            salex_p0_soft,
         )
 
     llm_enabled = llm_variant != "none"
@@ -655,6 +660,17 @@ def main() -> None:
             "Użyj np. 0.40 dla instancji z bardzo wysoką gęstością kolizji."
         ),
     )
+    parser.add_argument(
+        "--sa-lex-p0-soft",
+        type=float,
+        default=None,
+        dest="salex_p0_soft",
+        help=(
+            "Nadpisuje p0_soft w LexicographicSAAcceptance (sa-lex). "
+            "Domyślnie None = wartość z klasy (0.30). "
+            "Użyj np. 0.50 dla instancji zdominowanych przez koszt miękki."
+        ),
+    )
     parser.add_argument("--seeds", nargs="+", type=int, default=DEFAULT_SEEDS)
     parser.add_argument(
         "--time-limit",
@@ -927,6 +943,7 @@ def main() -> None:
                 llm_op,
                 tuned_configs.get(sel),
                 args.salex_p0_hard,
+                args.salex_p0_soft,
             ): (inst, sel, acc, seed, llm, llm_op)
             for inst, sel, acc, seed, llm, llm_op in jobs
         }
