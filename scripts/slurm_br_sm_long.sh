@@ -9,8 +9,10 @@
 #                    solver spędza 840k kroków przy "użytecznej" T zamiast 140k
 #   hot_1M         — 1 000 000 iteracji, p0_hard=0.70 (T0≈8.0 zamiast 2.16)
 #                    solver pozostaje ciepły przez ~250k kroków przy inf=6
+#   vhot_1M        — 1 000 000 iteracji, p0_hard=0.90 (T0≈21.8)
+#                    połączenie 1+2: długi przebieg + bardzo wysoka T0
 #
-# 2 warianty × 30 seedów × 1M iteracji, uruchamiane równolegle.
+# 3 warianty × 30 seedów × 1M iteracji, uruchamiane równolegle.
 # BR-SM-00 ≈ 300 it/s w późnej fazie → 1M ≈ ~55 min per seed na klastrze.
 #
 # Użycie:
@@ -79,7 +81,7 @@ run_bg() {
         > "$OUT/${name}.log" 2>&1 &
 }
 
-echo "Uruchamiam 2 warianty równolegle (60 przebiegów na 256 wątkach)..."
+echo "Uruchamiam 3 warianty równolegle (90 przebiegów na 256 wątkach)..."
 echo ""
 
 # 1M iteracji, domyślne p0_hard=0.25
@@ -90,13 +92,18 @@ pid_long=$!
 run_bg "hot_1M" --sa-lex-p0-hard 0.70
 pid_hot=$!
 
+# 1M iteracji, p0_hard=0.90 — T0≈21.8, połączenie 1+2
+run_bg "vhot_1M" --sa-lex-p0-hard 0.90
+pid_vhot=$!
+
 echo "  long_1M  PID=$pid_long"
 echo "  hot_1M   PID=$pid_hot"
+echo "  vhot_1M  PID=$pid_vhot"
 echo ""
 echo "Start: $(date)"
 
 rc=0
-for pid_name in "$pid_long:long_1M" "$pid_hot:hot_1M"; do
+for pid_name in "$pid_long:long_1M" "$pid_hot:hot_1M" "$pid_vhot:vhot_1M"; do
     pid="${pid_name%%:*}"
     name="${pid_name##*:}"
     if wait "$pid"; then
@@ -125,6 +132,7 @@ variants = [
     ("baseline 300k (ref)",  baseline_csv),
     ("long_1M  (p0=0.25)",   out_dir / "long_1M.csv"),
     ("hot_1M   (p0=0.70)",   out_dir / "hot_1M.csv"),
+    ("vhot_1M  (p0=0.90)",   out_dir / "vhot_1M.csv"),
 ]
 
 print(f"  {'Wariant':<24}  {'Wykonal.':>9}  {'inf med':>7}  {'inf min':>7}  {'obj min':>8}")
