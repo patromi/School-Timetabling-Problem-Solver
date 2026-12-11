@@ -218,6 +218,14 @@ def exec_namespace() -> dict[str, Any]:
         constraint_event_refs,
         constraint_resource_ids,
         event_resource_ids,
+        full_resources,
+        movable_event_indices,
+        move_is_clash_free,
+        resource_busy_slots,
+        resource_costs,
+        swap_is_clash_free,
+        swap_times,
+        time_day,
         time_index,
         time_slots,
         valid_start_times,
@@ -256,6 +264,14 @@ def exec_namespace() -> dict[str, Any]:
         "time_slots": time_slots,
         "constraint_event_refs": constraint_event_refs,
         "constraint_resource_ids": constraint_resource_ids,
+        "resource_busy_slots": resource_busy_slots,
+        "move_is_clash_free": move_is_clash_free,
+        "swap_is_clash_free": swap_is_clash_free,
+        "swap_times": swap_times,
+        "time_day": time_day,
+        "movable_event_indices": movable_event_indices,
+        "resource_costs": resource_costs,
+        "full_resource_ids": full_resources,
         # LLM code often calls replace(...) as if imported from dataclasses
         "replace": dataclasses.replace,
     }
@@ -264,19 +280,24 @@ def exec_namespace() -> dict[str, Any]:
 _TYPING_NAMES = ("List", "Dict", "Set", "Tuple", "Optional", "Any", "Iterable")
 
 
-def compile_apply(code: str, label: str) -> ApplyFn:
-    """Execute `code` in a fresh namespace and return its `apply`.
+def compile_function(code: str, label: str, name: str) -> Callable[..., Any]:
+    """Execute `code` in a fresh namespace and return its function `name`.
 
     Compiled with postponed annotations (PEP 563): an annotation naming a
-    type the namespace lacks would otherwise fail when apply is defined,
-    though it plays no part in what the code does."""
+    type the namespace lacks would otherwise fail when the function is
+    defined, though it plays no part in what the code does."""
     ns = exec_namespace()
     flags = __future__.annotations.compiler_flag
     exec(compile(code, label, "exec", flags=flags, dont_inherit=True), ns)
-    apply_fn = ns.get("apply")
-    if not callable(apply_fn):
-        raise TypeError("apply is not callable")
-    return cast(ApplyFn, apply_fn)
+    fn = ns.get(name)
+    if not callable(fn):
+        raise TypeError(f"{name} is not callable")
+    return cast(Callable[..., Any], fn)
+
+
+def compile_apply(code: str, label: str) -> ApplyFn:
+    """Execute `code` in a fresh namespace and return its `apply`."""
+    return cast(ApplyFn, compile_function(code, label, "apply"))
 
 
 # ── structure of a result ───────────────────────────────────────────────────
@@ -425,8 +446,9 @@ class _ForbiddenNodeVisitor(ast.NodeVisitor):
         raise SyntaxError("'global' not allowed")
 
 
-def static_check(code: str) -> dict[str, Any]:
-    """Layer 1: parse + AST analysis. Returns {"ok": bool, "error": str}."""
+def static_check(code: str, entry: str = "apply") -> dict[str, Any]:
+    """Layer 1: parse + AST analysis. Returns {"ok": bool, "error": str}.
+    `entry` is the top-level function the code must define."""
     try:
         tree = ast.parse(code)
     except SyntaxError as exc:
@@ -435,8 +457,8 @@ def static_check(code: str) -> dict[str, Any]:
     top_level_funcs = [
         node.name for node in tree.body if isinstance(node, ast.FunctionDef)
     ]
-    if "apply" not in top_level_funcs:
-        return {"ok": False, "error": "no top-level function named 'apply' found"}
+    if entry not in top_level_funcs:
+        return {"ok": False, "error": f"no top-level function named {entry!r} found"}
 
     try:
         _ForbiddenNodeVisitor().visit(tree)
@@ -503,21 +525,34 @@ def _subprocess_worker(
     result_queue: "multiprocessing.Queue[dict[str, Any]]",
     seed: int = 0,
     runs: int = SUBPROCESS_RUNS,
+    entry: str = "apply",
 ) -> None:
-    """Runs inside the child process.  Communicates via result_queue."""
+    """Runs inside the child process.  Communicates via result_queue.
+
+    `entry` is the function the code must define: "apply" (a heuristic) or
+    "choose_fragment" / "choose_seeds" (LNS fragment or seed chooser,
+    src.llm.fragment)."""
     try:
         import pickle
 
         instance: Instance = pickle.loads(instance_pickle)
         solution: Solution = pickle.loads(solution_pickle)
         try:
-            apply_fn = compile_apply(code, "<llm_heuristic>")
+            fn = compile_function(code, "<llm_heuristic>", entry)
         except Exception:
             result_queue.put(
                 {"ok": False, "step": 2, "error": traceback.format_exc()[-2000:]}
             )
             return
-        result_queue.put(run_checked(apply_fn, instance, solution, seed, runs))
+        if entry in ("choose_fragment", "choose_seeds"):
+            from src.llm.fragment import MAX_FRAGMENT, MAX_SEEDS, run_checked_fragment
+
+            max_len = MAX_SEEDS if entry == "choose_seeds" else MAX_FRAGMENT
+            result_queue.put(
+                run_checked_fragment(fn, instance, solution, seed, runs, max_len)
+            )
+        else:
+            result_queue.put(run_checked(fn, instance, solution, seed, runs))
     except BaseException:
         result_queue.put(
             {"ok": False, "step": 2, "error": traceback.format_exc()[-2000:]}
@@ -531,6 +566,7 @@ def subprocess_run(
     timeout_s: float | None = None,
     seed: int = 0,
     runs: int = SUBPROCESS_RUNS,
+    entry: str = "apply",
 ) -> dict[str, Any]:
     """Layer 2: execute code in an isolated subprocess with a hard timeout.
 
@@ -554,7 +590,7 @@ def subprocess_run(
     q: multiprocessing.Queue[dict[str, Any]] = ctx.Queue()
     proc = ctx.Process(
         target=_subprocess_worker,
-        args=(code, instance_pickle, solution_pickle, q, seed, runs),
+        args=(code, instance_pickle, solution_pickle, q, seed, runs, entry),
         daemon=True,
     )
     proc.start()

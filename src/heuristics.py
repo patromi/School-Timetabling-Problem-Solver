@@ -1,6 +1,7 @@
 import random
 from collections.abc import Callable
 from dataclasses import dataclass, replace
+from typing import Any
 
 from src.construct import _split_duration_bounds, linked_event_groups
 from src.evaluator_ref import (
@@ -59,6 +60,11 @@ class Heuristic:
     # run_lahc leaves it out of the pool where it cannot, so instances it
     # does not concern keep exactly the pool (and the results) they had.
     applicable: Callable[[Instance], bool] | None = None
+    # The guard (src.llm.guard.GuardedApply) of LLM code that runs inside a
+    # trusted operator rather than as `apply` itself -- the LNS operator
+    # whose fragment an LLM chooses (src.llm.fragment). The solver drops the
+    # heuristic when this guard is disabled, as it does for a guarded apply.
+    guard: Any = None
 
 
 def move_random(solution: Solution, instance: Instance, rng: random.Random) -> Solution:

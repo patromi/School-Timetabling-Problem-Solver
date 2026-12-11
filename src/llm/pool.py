@@ -20,17 +20,20 @@ the same seeds would otherwise replay the heuristics of an old one (skipping
 the effectiveness gate) instead of asking the LLM.
 """
 
+import functools
 import hashlib
 import json
 import os
 import random
 import time
 import traceback
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from src.heuristics import Heuristic
 from src.llm import client as llm_client
+from src.llm import fragment as llm_fragment
 from src.llm import replay as llm_replay
 from src.llm import validator as llm_validator
 from src.llm.prompt import VARIANT_A, Diagnostic, build
@@ -108,6 +111,16 @@ class GenerationStats:
         return {
             f"step_{i + 1}_pass_rate": self.passed_step[i] / n for i in range(4)
         } | {"overall_acceptance_rate": self.accepted / n}
+
+
+_Validate = Callable[..., tuple[llm_validator.ValidationResult, Heuristic | None]]
+
+
+def _validator_for(prompt_variant: str) -> _Validate:
+    """validate() of the variant: the fragment chooser ("frag") has its own."""
+    if prompt_variant in llm_fragment.FRAGMENT_VARIANTS:
+        return functools.partial(llm_fragment.validate, variant=prompt_variant)
+    return llm_validator.validate
 
 
 def _extract_code(content: str) -> str:
@@ -196,10 +209,11 @@ def _from_replay(
         return None
     heuristics: list[Heuristic] = []
     results: list[llm_validator.ValidationResult] = []
+    validate = _validator_for(prompt_variant)
     for entry in entries:
         # seed of the original validation (older files: candidate_idx)
         sample_idx = int(entry.get("sample_idx", entry["candidate_idx"]))
-        result, heuristic = llm_validator.validate(
+        result, heuristic = validate(
             code=str(entry["code"]),
             h_id=str(entry["h_id"]),
             instance=instance,
@@ -223,11 +237,12 @@ def _validate_safely(
     solution: Solution,
     pool: list[Heuristic],
     seed: int,
+    prompt_variant: str = VARIANT_A,
 ) -> tuple[llm_validator.ValidationResult, Heuristic | None]:
     """validate(), with an unexpected exception inside it recorded as a
     step-2 failure of the candidate instead of ending the run."""
     try:
-        return llm_validator.validate(
+        return _validator_for(prompt_variant)(
             code=code,
             h_id=h_id,
             instance=instance,
@@ -241,7 +256,7 @@ def _validate_safely(
         return llm_validator.ValidationResult(False, 2, error, code), None
 
 
-def maybe_generate(
+def maybe_generate(  # noqa: C901 — replay path, fresh path, two variants
     instance: Instance,
     solution: Solution,
     pool: list[Heuristic],
@@ -282,6 +297,11 @@ def maybe_generate(
     """
     if current_step - last_llm_step < LLM_COOLDOWN_ITERATIONS:
         return [], last_llm_step, trigger_idx
+    fragment_mode = prompt_variant in llm_fragment.FRAGMENT_VARIANTS
+    if fragment_mode and infeasibility > 0:
+        # the LNS operator declines infeasible plans: a chooser asked for now
+        # would fail step 4; wait for a trigger in the feasible phase
+        return [], last_llm_step, trigger_idx
     del rng  # validation seeds come from _validation_seed
 
     def register(heuristic: Heuristic) -> None:
@@ -310,7 +330,11 @@ def maybe_generate(
         pool=pool,
         selector=selector if isinstance(selector, UCBSelector) else None,
     )
-    messages = build(diagnostic, variant=prompt_variant)
+    messages = (
+        llm_fragment.build(diagnostic, prompt_variant)
+        if fragment_mode
+        else build(diagnostic, variant=prompt_variant)
+    )
 
     results: list[llm_validator.ValidationResult] = []
     fresh_heuristics: list[Heuristic] = []
@@ -333,7 +357,12 @@ def maybe_generate(
             code = _extract_code(llm_resp.content)
             # Use a content hash so the id is stable across runs with the
             # same LLM response (e.g. cache hits) rather than wall-clock time.
-            h_id = f"llm_{hashlib.sha256(code.encode()).hexdigest()[:12]}"
+            prefix = (
+                {"frag": "lns_llm", "seed": "seed_llm"}[prompt_variant]
+                if fragment_mode
+                else "llm"
+            )
+            h_id = f"{prefix}_{hashlib.sha256(code.encode()).hexdigest()[:12]}"
         except Exception as exc:
             stats.llm_call_failures += 1
             print(f"[llm] wywołanie LLM nieudane: {exc}"[:300], flush=True)
@@ -346,6 +375,7 @@ def maybe_generate(
             solution,
             pool,
             _validation_seed(seed, trigger_idx, sample_idx),
+            prompt_variant,
         )
         results.append(result)
 

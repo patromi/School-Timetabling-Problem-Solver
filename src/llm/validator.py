@@ -67,13 +67,15 @@ def _mean_cost(
     heuristic: Heuristic,
     n_runs: int,
     rng: random.Random,
-) -> tuple[float, int]:
+) -> tuple[float, int, int]:
     """Mean cost of the heuristic's results (the input's cost when it raises
-    ValueError) and how many results differ from the input."""
+    ValueError), how many results differ from the input and how many of those
+    are feasible."""
     base_cost = evaluate_cost(instance, solution).as_scalar()
     base_key = sorted((se.event_ref, se.time_ref or "") for se in solution.events)
     total = 0.0
     changed = 0
+    feasible = 0
     for _ in range(n_runs):
         try:
             candidate = heuristic.apply(solution, instance, rng)
@@ -82,10 +84,13 @@ def _mean_cost(
         except ValueError:
             total += base_cost
             continue
-        total += evaluate_cost(instance, candidate).as_scalar()
+        cost = evaluate_cost(instance, candidate)
+        total += cost.as_scalar()
         key = sorted((se.event_ref, se.time_ref or "") for se in candidate.events)
-        changed += key != base_key
-    return total / n_runs, changed
+        if key != base_key:
+            changed += 1
+            feasible += cost.infeasibility == 0
+    return total / n_runs, changed, feasible
 
 
 def _fail(step: int, error: str, code: str) -> tuple[ValidationResult, None]:
@@ -134,7 +139,7 @@ def validate(
 
     baseline = next((h for h in pool if h.id == _EFFECTIVENESS_BASELINE_ID), None)
     try:
-        cand_avg, changed = _mean_cost(
+        cand_avg, changed, feasible = _mean_cost(
             instance, solution, heuristic, _EFFECTIVENESS_RUNS, random.Random(seed)
         )
     except LLMHeuristicFailure as exc:
@@ -146,8 +151,19 @@ def validate(
             f"{_EFFECTIVENESS_RUNS + sandbox.SUBPROCESS_RUNS} calls",
             code,
         )
+    # On a feasible input every infeasible candidate is rejected by the solver.
+    # In E-OPT (07.12.2026) all 28 accepted R1 heuristics broke the plan on
+    # every call (one-lesson moves on instances whose classes fill the week)
+    # and the move_random baseline, just as bad there, let them through.
+    if feasible == 0 and evaluate_cost(instance, solution).infeasibility == 0:
+        return _fail(
+            4,
+            f"no feasible result in {_EFFECTIVENESS_RUNS} calls on a feasible "
+            f"input (every change breaks a hard constraint)",
+            code,
+        )
     if baseline is not None:
-        base_avg, _ = _mean_cost(
+        base_avg, _, _ = _mean_cost(
             instance, solution, baseline, _EFFECTIVENESS_RUNS, random.Random(seed)
         )
         if cand_avg > base_avg * _EFFECTIVENESS_TOLERANCE:

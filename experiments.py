@@ -41,6 +41,30 @@ DEFAULT_ARCHIVE = Path(__file__).parent / "data" / "xhstt2014" / "XHSTT-2014.xml
 # Best parameters of the selector tuning (round 4, data/results/tuning_v4), the
 # default configuration of every experiment; --tuned none switches it off.
 DEFAULT_TUNED_CONFIG = Path(__file__).parent / "configs" / "tuned.json"
+# Best known solutions and lower bounds of the XHSTT site (docs/cel_optimum.md)
+BEST_KNOWN = Path(__file__).parent / "data" / "xhstt2014" / "best_known.csv"
+
+
+def _lower_bounds() -> dict[str, tuple[int, int]]:
+    """Instance id -> (hard, soft) lower bound from BEST_KNOWN ({} if absent)."""
+    if not BEST_KNOWN.exists():
+        return {}
+    with BEST_KNOWN.open(newline="", encoding="utf-8") as f:
+        return {
+            row["instance"]: (int(row["lb_hard"]), int(row["lb_soft"]))
+            for row in csv.DictReader(f)
+        }
+
+
+def gap_to_lb(instance_id: str, infeasibility: int, objective: int) -> int | None:
+    """Soft cost above the lower bound for a plan that reaches the hard lower
+    bound, None otherwise (no plan of that hardness, or no bound known)."""
+    bound = _lower_bounds().get(instance_id)
+    if bound is None or infeasibility != bound[0]:
+        return None
+    return objective - bound[1]
+
+
 DEFAULT_INSTANCES = ["BR-SA-00", "ZA-WD-09", "AU-SA-96"]
 DEFAULT_SELECTORS = ["random", "epsilon-greedy", "ucb"]
 DEFAULT_ACCEPTANCE = ["sa"]
@@ -119,6 +143,16 @@ class RunResult:
     llm_op_calls: int = 0
     llm_op_improved: int = 0
     llm_op_failures: int = 0
+    # LLM heuristics removed for no improving candidate (src.lahc.LLM_PRUNE_CALLS)
+    llm_unproductive_dropped: int = 0
+    # soft cost above the known lower bound (data/xhstt2014/best_known.csv),
+    # empty when the plan is not at the hard lower bound; at_optimum: gap 0
+    gap_to_lb: int | None = None
+    at_optimum: bool = False
+    # LNS operator in the pool (--lns): "none", "random" (src.lns with the
+    # default fragment chooser) or "adaptive" (same, fragment size adapts).
+    # Last column, so --resume on an older CSV only adds a trailing value.
+    lns: str = "none"
 
 
 def _apply_preset(args: argparse.Namespace) -> None:
@@ -301,6 +335,11 @@ def _run_one(
     untuned_sa: bool = False,
     llm_op: str = "none",
     tuned: dict[str, Any] | None = None,
+    llm_on_feasible: bool = False,
+    llm_feasible_period: int | None = None,
+    # None: src.lahc.LLM_PRUNE_CALLS; 0: never remove an LLM heuristic
+    llm_prune_calls: int | None = None,
+    lns: str = "none",
 ) -> RunResult:
     """Run one solver configuration. Imports inside so ProcessPoolExecutor
     can spawn cleanly without pickling the module-level state.
@@ -332,6 +371,20 @@ def _run_one(
     inf0, obj0 = evaluate_cost_components(instance, initial)
 
     base_pool = [h for h in MANUAL_HEURISTICS if h.id not in exclude_heuristics]
+    if lns == "random":
+        # LNS with the default chooser: the baseline for the LLM-chosen
+        # fragment (--llm-variants frag), docs/plan_lns_2026-12-09.md
+        from src.lns import LNS_HEURISTIC
+
+        base_pool.append(LNS_HEURISTIC)
+    elif lns == "adaptive":
+        # fragment size adapts to search outcomes (Ye et al. 2025); the
+        # heuristic holds that state, so a fresh one per run
+        from src.lns import make_adaptive_lns_heuristic
+
+        base_pool.append(make_adaptive_lns_heuristic())
+    elif lns != "none":
+        raise ValueError(f"unknown --lns value {lns!r}")
 
     if selector_name == "ucb-preprocessing":
         selector, base_pool = _preprocessing_selector(instance, base_pool, tuned)
@@ -377,6 +430,7 @@ def _run_one(
     llm_operators = None
     if llm_op != "none":
         from src.llm.operator import LLM_OPERATOR_HEURISTICS
+
         op_map = {"1": [0], "2": [1], "3": [2], "all": [0, 1, 2]}
         llm_operators = [LLM_OPERATOR_HEURISTICS[i] for i in op_map[llm_op]]
 
@@ -398,7 +452,9 @@ def _run_one(
             instance,
             initial,
             rng,
-            max_iterations=iteration_budget if iteration_budget is not None else MAX_ITERATIONS,
+            max_iterations=iteration_budget
+            if iteration_budget is not None
+            else MAX_ITERATIONS,
             max_seconds=None if iteration_budget is not None else time_limit,
             selector=selector,
             acceptance=acceptance,
@@ -419,6 +475,13 @@ def _run_one(
             llm_trigger_multiplier=llm_trigger,
             llm_stats=llm_stats,
             llm_operators=llm_operators,
+            llm_on_feasible=llm_on_feasible,
+            llm_feasible_period=llm_feasible_period,
+            llm_prune_calls=(
+                lahc_module.LLM_PRUNE_CALLS
+                if llm_prune_calls is None
+                else (llm_prune_calls or None)
+            ),
             seed=seed,
             stats=run_stats,
         )
@@ -430,6 +493,7 @@ def _run_one(
 
     elapsed = time.monotonic() - t0
     inf1, obj1 = evaluate_cost_components(instance, best)
+    gap = gap_to_lb(instance_id, inf1, obj1)
 
     llm_calls = llm_stats.total_calls if llm_stats else 0
     llm_candidates_gen = llm_stats.candidates_generated if llm_stats else 0
@@ -468,6 +532,9 @@ def _run_one(
                         "llm_op_calls": run_stats.llm_op_calls,
                         "llm_op_improved": run_stats.llm_op_improved,
                         "llm_op_failures": run_stats.llm_op_failures,
+                        "llm_unproductive_dropped": run_stats.llm_unproductive_dropped,
+                        "gap_to_lb": gap,
+                        "lns": lns,
                         "tuned": tuned,
                         "infeasibility_before": inf0,
                         "objective_before": obj0,
@@ -509,6 +576,10 @@ def _run_one(
         llm_op_calls=run_stats.llm_op_calls,
         llm_op_improved=run_stats.llm_op_improved,
         llm_op_failures=run_stats.llm_op_failures,
+        llm_unproductive_dropped=run_stats.llm_unproductive_dropped,
+        gap_to_lb=gap,
+        at_optimum=gap == 0,
+        lns=lns,
     )
 
 
@@ -517,10 +588,11 @@ def _print_table(results: list[RunResult]) -> None:
 
     groups: dict[tuple[str, str, str, str], list[RunResult]] = defaultdict(list)
     for r in results:
-        groups[(r.instance_id, r.selector, r.acceptance, r.llm_variant)].append(r)
+        llm = r.llm_variant + (f"+lns-{r.lns}" if r.lns != "none" else "")
+        groups[(r.instance_id, r.selector, r.acceptance, llm)].append(r)
 
     header = (
-        f"{'Instancja':12} {'Selektor':15} {'Acc':4} {'LLM':5} {'N':>3} "
+        f"{'Instancja':12} {'Selektor':15} {'Acc':4} {'LLM':9} {'N':>3} "
         f"{'inf_avg':>9} {'inf_min':>7} "
         f"{'obj_avg':>9} {'obj_min':>7} "
         f"{'t_avg':>7} {'llm_acc':>7}"
@@ -537,7 +609,7 @@ def _print_table(results: list[RunResult]) -> None:
         llm_cand_total = sum(r.llm_candidates for r in runs)
         llm_rate = f"{llm_acc_total}/{llm_cand_total}" if llm_cand_total > 0 else "-"
         print(
-            f"{inst:12} {sel:15} {acc:4} {llm:5} {len(runs):>3} "
+            f"{inst:12} {sel:15} {acc:4} {llm:9} {len(runs):>3} "
             f"{sum(infs) / len(infs):>9.1f} {min(infs):>7} "
             f"{sum(objs) / len(objs):>9.1f} {min(objs):>7} "
             f"{sum(ts) / len(ts):>7.1f}s {llm_rate:>7}"
@@ -558,9 +630,12 @@ def _append_csv(result: RunResult, path: Path) -> None:
         writer.writerow(result.__dict__)
 
 
-def _done_runs(path: Path) -> set[tuple[str, str, str, int, str, str]]:
-    """Keys (instance, selector, acceptance, seed, llm_variant, llm_op) of the runs
-    already in a results CSV, for --resume."""
+_JobKey = tuple[str, str, str, int, str, str, str]
+
+
+def _done_runs(path: Path) -> set[_JobKey]:
+    """Keys (instance, selector, acceptance, seed, llm_variant, llm_op, lns) of
+    the runs already in a results CSV, for --resume."""
     if not path.exists():
         return set()
     with path.open(newline="", encoding="utf-8") as f:
@@ -572,14 +647,13 @@ def _done_runs(path: Path) -> set[tuple[str, str, str, int, str, str]]:
                 int(row["seed"]),
                 row.get("llm_variant") or "none",
                 row.get("llm_op") or "none",
+                row.get("lns") or "none",
             )
             for row in csv.DictReader(f)
         }
 
 
-def _pending_jobs(
-    jobs: list[tuple[str, str, str, int, str, str]], output: Path, resume: bool
-) -> list[tuple[str, str, str, int, str, str]]:
+def _pending_jobs(jobs: list[_JobKey], output: Path, resume: bool) -> list[_JobKey]:
     """With `resume`, the jobs not yet in `output`; without it all of them,
     and an existing `output` is removed so the new run starts it afresh."""
     if not resume:
@@ -761,7 +835,8 @@ def main() -> None:
         default=DEFAULT_LLM_VARIANTS,
         metavar="VARIANT",
         help=(
-            "LLM prompt variants to include: none a b rag "
+            "LLM prompt variants to include: none a b rag frag (frag: the LLM "
+            "chooses the LNS fragment, feasible phase only) "
             "(default: none — static pool only). "
             "With a local Ollama use --workers 1 when any variant != none."
         ),
@@ -773,6 +848,18 @@ def main() -> None:
         help=f"idle_limit multiplier before LLM fires (default {DEFAULT_LLM_TRIGGER})",
     )
     parser.add_argument(
+        "--lns",
+        nargs="+",
+        choices=["none", "random", "adaptive"],
+        default=["none"],
+        help=(
+            "LNS operator in the pool (src/lns.py), a dimension of the matrix: "
+            "none (default) or random (fragment of 4 resources x 2 days chosen "
+            "at random, the baseline for --llm-variants frag) or adaptive (the same, "
+            "with the lesson cap adapting between 8 and 24 to search outcomes)"
+        ),
+    )
+    parser.add_argument(
         "--llm-operator",
         choices=["none", "1", "2", "3", "all"],
         default="none",
@@ -780,6 +867,28 @@ def main() -> None:
             "Direct LLM operator called at stagnation (independent of --llm-variants): "
             "1=JSON moves, 2=event filter+best-slot, 3=chain-of-thought, "
             "all=all three in sequence (default: none)"
+        ),
+    )
+    parser.add_argument(
+        "--llm-on-feasible",
+        action="store_true",
+        help="wywołaj LLM raz, gdy najlepszy plan pierwszy raz jest wykonalny",
+    )
+    parser.add_argument(
+        "--llm-feasible-period",
+        type=int,
+        default=None,
+        metavar="N",
+        help="w fazie wykonalnej wywołuj LLM co N iteracji (domyślnie wyłączone)",
+    )
+    parser.add_argument(
+        "--llm-prune-calls",
+        type=int,
+        default=None,
+        metavar="N",
+        help=(
+            "usuń heurystykę LLM bez poprawiającego kandydata po N wywołaniach "
+            "(domyślnie src.lahc.LLM_PRUNE_CALLS; 0 wyłącza)"
         ),
     )
     parser.add_argument(
@@ -814,9 +923,13 @@ def main() -> None:
         tuned_configs = json.loads(tuned_path.read_text(encoding="utf-8"))
         missing = [s for s in args.selectors if s not in tuned_configs]
         if missing:
-            sys.exit(f"--tuned: brak konfiguracji dla selektorów {missing} w {args.tuned}")
+            sys.exit(
+                f"--tuned: brak konfiguracji dla selektorów {missing} w {args.tuned}"
+            )
         if args.acceptance != ["sa"]:
-            sys.exit("--tuned ustala kryterium akceptacji (SA); nie podawaj --acceptance")
+            sys.exit(
+                "--tuned ustala kryterium akceptacji (SA); nie podawaj --acceptance"
+            )
         print(f"Konfiguracja ze strojenia: {args.tuned}")
         for s in args.selectors:
             print(f"  {s}: {tuned_configs[s]}")
@@ -848,12 +961,13 @@ def main() -> None:
         log_dir.mkdir(parents=True, exist_ok=True)
 
     jobs = [
-        (inst, sel, acc, seed, llm, args.llm_operator)
+        (inst, sel, acc, seed, llm, args.llm_operator, lns)
         for inst in args.instances
         for sel in args.selectors
         for acc in args.acceptance
         for seed in args.seeds
         for llm in llm_variants
+        for lns in args.lns
     ]
     jobs = _pending_jobs(jobs, args.output, args.resume)
     total = len(jobs)
@@ -862,7 +976,7 @@ def main() -> None:
         f"{len(args.selectors)} selektorow x "
         f"{len(args.acceptance)} kryteriow x "
         f"{len(args.seeds)} seedow x "
-        f"{len(llm_variants)} LLM-wariantow = {total} uruchomien"
+        f"{len(llm_variants)} LLM-wariantow x {len(args.lns)} LNS = {total} uruchomien"
     )
     if args.iterations is not None:
         print(f"  Limit iteracji: {args.iterations}/run  Workers: {args.workers}")
@@ -876,10 +990,13 @@ def main() -> None:
     else:
         print()
 
-    def _log_name(inst: str, sel: str, acc: str, seed: int, llm: str) -> "Path | None":
+    def _log_name(
+        inst: str, sel: str, acc: str, seed: int, llm: str, lns: str
+    ) -> "Path | None":
         if log_dir is None:
             return None
         llm_tag = f"_llm-{llm}" if llm != "none" else ""
+        llm_tag += f"_lns-{lns}" if lns != "none" else ""
         return log_dir / f"{inst}_{sel}{llm_tag}_{acc}_seed{seed:02d}.jsonl"
 
     results: list[RunResult] = []
@@ -895,7 +1012,7 @@ def main() -> None:
                 acc,
                 seed,
                 args.time_limit,
-                _log_name(inst, sel, acc, seed, llm),
+                _log_name(inst, sel, acc, seed, llm, lns),
                 args.construct,
                 args.select_perturbations,
                 args.time_aware_reward,
@@ -909,18 +1026,27 @@ def main() -> None:
                 args.untuned_sa,
                 llm_op,
                 tuned_configs.get(sel),
-            ): (inst, sel, acc, seed, llm, llm_op)
-            for inst, sel, acc, seed, llm, llm_op in jobs
+                args.llm_on_feasible,
+                args.llm_feasible_period,
+                args.llm_prune_calls,
+                lns,
+            ): (inst, sel, acc, seed, llm, llm_op, lns)
+            for inst, sel, acc, seed, llm, llm_op, lns in jobs
         }
         for fut in as_completed(futures):
-            inst, sel, acc, seed, llm, llm_op = futures[fut]
+            inst, sel, acc, seed, llm, llm_op, lns = futures[fut]
             try:
                 r = fut.result()
                 results.append(r)
                 _append_csv(r, args.output)
                 done += 1
-                llm_info = f"  llm={llm} acc={r.llm_accepted}/{r.llm_candidates}" if llm != "none" else ""
+                llm_info = (
+                    f"  llm={llm} acc={r.llm_accepted}/{r.llm_candidates}"
+                    if llm != "none"
+                    else ""
+                )
                 op_info = f"  op={llm_op}" if llm_op != "none" else ""
+                op_info += f"  lns={lns}" if lns != "none" else ""
                 print(
                     f"  [{done:>3}/{total}] {inst:12} {sel:15} {acc:4} seed={seed}  "
                     f"inf={r.infeasibility_after:>5}  obj={r.objective_after:>6}  "
@@ -929,7 +1055,7 @@ def main() -> None:
             except Exception as e:
                 done += 1
                 print(
-                    f"  [{done:>3}/{total}] {inst} {sel} {acc} seed={seed} llm={llm} op={llm_op}  BLAD: {e}",
+                    f"  [{done:>3}/{total}] {inst} {sel} {acc} seed={seed} llm={llm} op={llm_op} lns={lns}  BLAD: {e}",
                     file=sys.stderr,
                 )
 
