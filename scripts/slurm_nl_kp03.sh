@@ -5,20 +5,24 @@
 # NL-KP-03 jest zdominowany przez LimitBusyTimes/LimitIdleTimes (soft) —
 # feasibility jest łatwa, wyzwaniem jest minimalizacja objective.
 #
-# 2 warianty × 20 seedów × 500k iteracji, uruchamiane równolegle:
+# UWAGA: NL-KP-03 ≈ 6 it/s lokalnie (1156 zdarzeń, duży inkrementalny ewaluator).
+# Na klastrze szacunkowo 20–40 it/s. Domyślne 50k iteracji ≈ 20–40 min per seed.
+# Dla dłuższego przebiegu: EXP_ITERS=200000 sbatch ...
+#
+# 2 warianty × 20 seedów × 50k iteracji, uruchamiane równolegle:
 #   baseline — bez perturbacji (domyślne)
 #   perturb  — perturbacje włączone, idle_limit=20000
 #
 # Użycie:
 #   sbatch -A <KONTO> scripts/slurm_nl_kp03.sh
-#   EXP_SEEDS="0 1 2 3 4" EXP_ITERS=100000 sbatch -A <KONTO> \
+#   EXP_SEEDS="0 1 2 3 4" EXP_ITERS=200000 sbatch -A <KONTO> \
 #       --export=ALL scripts/slurm_nl_kp03.sh
 
 #SBATCH -J nl_kp03
 #SBATCH -p obl
 #SBATCH --exclusive
 #SBATCH --mem 0
-#SBATCH -t 8:00:00
+#SBATCH -t 2:00:00
 #SBATCH -o slurm_nl_kp03_%j.out
 #SBATCH -e slurm_nl_kp03_%j.err
 
@@ -27,7 +31,7 @@ set -euo pipefail
 PROJ="${PROJ:-$SLURM_SUBMIT_DIR}"
 INSTANCE="NL-KP-03"
 SEEDS="${EXP_SEEDS:-$(seq -s' ' 0 19)}"
-ITERS="${EXP_ITERS:-500000}"
+ITERS="${EXP_ITERS:-50000}"
 # 2 warianty × 20 seedów = 40 procesów na 256 wątkach
 WORKERS="${EXP_WORKERS:-20}"
 
