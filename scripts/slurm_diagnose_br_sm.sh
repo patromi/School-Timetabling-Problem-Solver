@@ -61,7 +61,8 @@ if head -c 200 data/xhstt2014/XHSTT-2014.xml | grep -q "git-lfs"; then
     exit 1
 fi
 
-# run NAZWA [argumenty experiments.py...] — uruchamia w tle, zwraca PID
+# run_bg NAZWA [argumenty experiments.py...] — startuje w tle; $! to PID
+# Wywołuj BEZ $() żeby proces był dzieckiem tego shella, nie subshellu.
 run_bg() {
     local name="$1"
     shift
@@ -79,16 +80,16 @@ run_bg() {
         --resume \
         "$@" \
         > "$OUT/${name}.log" 2>&1 &
-    echo $!
 }
 
 echo "Uruchamiam 4 warianty równolegle (łącznie 120 przebiegów na 256 wątkach)..."
 echo ""
 
-pid_baseline=$(run_bg "baseline" --exclude-heuristic repair_clash)
-pid_repair=$(run_bg "repair")
-pid_hot=$(run_bg "hot" --sa-lex-p0-hard 0.40 --exclude-heuristic repair_clash)
-pid_hot_repair=$(run_bg "hot_repair" --sa-lex-p0-hard 0.40)
+run_bg "baseline" --exclude-heuristic repair_clash;  pid_baseline=$!
+run_bg "repair";                                      pid_repair=$!
+run_bg "hot" --sa-lex-p0-hard 0.40 \
+             --exclude-heuristic repair_clash;        pid_hot=$!
+run_bg "hot_repair" --sa-lex-p0-hard 0.40;           pid_hot_repair=$!
 
 echo "  baseline   PID=$pid_baseline"
 echo "  repair     PID=$pid_repair"
@@ -99,7 +100,8 @@ echo "Start: $(date)"
 
 # Czekaj na wszystkie i zbierz kody wyjścia
 rc=0
-for pid_name in "$pid_baseline:baseline" "$pid_repair:repair" "$pid_hot:hot" "$pid_hot_repair:hot_repair"; do
+for pid_name in "$pid_baseline:baseline" "$pid_repair:repair" \
+                "$pid_hot:hot" "$pid_hot_repair:hot_repair"; do
     pid="${pid_name%%:*}"
     name="${pid_name##*:}"
     if wait "$pid"; then
