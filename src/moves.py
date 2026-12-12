@@ -12,6 +12,8 @@ from src.evaluator_ref import (
     _referenced_ids,
     _register_instance,
     _resources_in_applies_to,
+    _time_ids_ordered,
+    _unavailable_time_ids,
     valid_start_time_ids,
 )
 from src.model import (
@@ -812,18 +814,21 @@ def split_resize_move(
 def fix_distribute_split_move(
     instance: Instance, solution: Solution, rng: random.Random
 ) -> Solution:
-    """Soft-phase targeted move: finds an event violating a
-    DistributeSplitEventsConstraint and re-splits it so it has the required
-    number of pieces with the target duration.
+    """Soft-phase structural move targeting DistributeSplitEventsConstraint.
 
-    Picks one violating event at random, builds a new split that satisfies
-    the constraint's Duration/Minimum/Maximum, and assigns random valid start
-    times to the new pieces.  SA decides acceptance.
+    Finds an event that needs more pieces of `target_dur` (count < min) and
+    merges two of its consecutive dur=1 pieces into one dur=2 piece.  Because
+    the resources were already scheduled at both slots, the merge introduces
+    zero new resource conflicts -- infeasibility is preserved exactly.
 
-    Raises ValueError if the instance has no DistributeSplitEventsConstraint
-    soft constraints, or if there are currently no violations (all satisfied)."""
-    _split_duration_bounds, _split_durations = _get_split_helpers()
+    Strategy: for each violating event collect all adjacent pairs of dur=1
+    pieces whose first slot is a valid start for duration 2 (same day, no
+    overflow).  Pick one pair at random and replace it with a single dur=2
+    piece at the first slot.  Returns `solution` unchanged when no mergeable
+    pair exists (neutral move; SA rejects, UCB learns).
 
+    Raises ValueError if the instance has no soft DistributeSplitEventsConstraint
+    or if there are currently no violations."""
     dist_cs = [
         c
         for c in instance.constraints
@@ -836,67 +841,217 @@ def fix_distribute_split_move(
     for se in solution.events:
         groups.setdefault(se.event_ref, []).append(se)
 
-    event_by_id = {e.id: e for e in instance.events}
+    # valid starts for dur=2 — encodes both day-boundary and overflow check.
+    valid_dur2 = set(valid_start_time_ids(instance, 2))
+    # position lookup: time_id -> index in instance.times
+    ordered = _time_ids_ordered(instance)
+    pos: dict[str, int] = {t: i for i, t in enumerate(ordered)}
 
-    # Collect (event, target_dur, want_count) for every violating event.
-    candidates: list[tuple[str, int, int]] = []
+    # Collect mergeable pairs: (event_id, piece_a, piece_b) where
+    #   piece_a.duration == piece_b.duration == 1,
+    #   piece_b starts exactly one slot after piece_a,
+    #   piece_a's time is a valid start for dur=2.
+    MergeCandidate = tuple[str, SolutionEvent, SolutionEvent]
+    merge_pool: list[MergeCandidate] = []
+
     for c in dist_cs:
         target_dur = int(c.params["Duration"])
+        if target_dur != 2:
+            # Only handle the dur=2 merge case; other targets left for future work.
+            continue
         min_count = int(c.params.get("Minimum", 0))
-        max_count = int(c.params.get("Maximum", 10**9))
         points = _event_point_counts(instance, c.applies_to)
         for event in instance.events:
             if points.get(event.id, 0) == 0:
                 continue
             pieces = groups.get(event.id, [])
             count = sum(1 for p in pieces if p.duration == target_dur)
-            if count < min_count:
-                candidates.append((event.id, target_dur, min_count))
-            elif count > max_count:
-                candidates.append((event.id, target_dur, max_count))
+            if count >= min_count:
+                continue
+            # Event needs more dur=2 pieces; look for mergeable consecutive pairs.
+            dur1 = [p for p in pieces if p.duration == 1 and p.time_ref is not None]
+            dur1_sorted = sorted(dur1, key=lambda p: pos.get(p.time_ref or "", 0))
+            for i in range(len(dur1_sorted) - 1):
+                pa, pb = dur1_sorted[i], dur1_sorted[i + 1]
+                t_a = pa.time_ref
+                t_b = pb.time_ref
+                if t_a is None or t_b is None:
+                    continue
+                if t_a not in valid_dur2:
+                    continue
+                if pos.get(t_b, -1) != pos.get(t_a, -2) + 1:
+                    continue
+                merge_pool.append((event.id, pa, pb))
+
+    if not merge_pool:
+        # No mergeable pair found — return unchanged so the caller (SA) can skip.
+        return solution
+
+    event_ref, pa, pb = rng.choice(merge_pool)
+    merged = SolutionEvent(event_ref=event_ref, time_ref=pa.time_ref, duration=2)
+    new_events = [se for se in solution.events if se is not pa and se is not pb]
+    new_events.append(merged)
+    return replace(solution, events=new_events)
+
+
+def fix_cluster_days_move(
+    instance: Instance, solution: Solution, rng: random.Random
+) -> Solution:
+    """Soft-phase swap targeting ClusterBusyTimesConstraint (MaxNofDays).
+
+    Finds a teacher (resource) working on more days than allowed, picks their
+    'extra' day (fewest events), and swaps one of its events E with an event F
+    on a day the teacher already uses.  Swapping preserves feasibility when E
+    and F share no resources -- we verify this with an occupancy check before
+    committing, so the returned solution always has the same infeasibility as
+    the input.
+
+    Returns `solution` unchanged when no feasible swap partner exists.
+
+    Raises ValueError if the instance has no soft ClusterBusyTimesConstraint."""
+    cbc_cs = [
+        c
+        for c in instance.constraints
+        if c.type == "ClusterBusyTimesConstraint" and not c.required
+    ]
+    if not cbc_cs:
+        raise ValueError("no soft ClusterBusyTimesConstraint in instance")
+
+    day_group_ids = frozenset(g.id for g in instance.time_groups if g.kind == "Day")
+    time_to_day: dict[str, str | None] = {
+        t.id: next((r for r in t.group_refs if r in day_group_ids), None)
+        for t in instance.times
+    }
+    time_positions: dict[str, int] = {t.id: i for i, t in enumerate(instance.times)}
+    n_times = len(instance.times)
+    event_by_id = {e.id: e for e in instance.events}
+
+    # resource_id -> day_ref -> {id(se): se}
+    res_day_events: dict[str, dict[str, dict[int, SolutionEvent]]] = {}
+    for se in solution.events:
+        if se.time_ref is None:
+            continue
+        ev = event_by_id.get(se.event_ref)
+        if ev is None:
+            continue
+        resources = [er.resource_ref for er in ev.resources if er.resource_ref]
+        dur = se.duration or 1
+        base = time_positions.get(se.time_ref, 0)
+        for d in range(dur):
+            idx = base + d
+            if idx >= n_times:
+                break
+            day = time_to_day.get(instance.times[idx].id)
+            if day is None:
+                continue
+            for r in resources:
+                res_day_events.setdefault(r, {}).setdefault(day, {})[id(se)] = se
+
+    violators: list[tuple[str, str, frozenset[str]]] = []
+    for c in cbc_cs:
+        target_groups = frozenset(
+            ref["reference"] for ref in c.params.get("TimeGroups", [])
+        )
+        maximum = int(c.params.get("Maximum", 10**9))
+        for resource_id in _resources_in_applies_to(instance, c.applies_to):
+            active = frozenset(res_day_events.get(resource_id, {}).keys()) & target_groups
+            if len(active) <= maximum:
+                continue
+            extra_day = min(
+                active,
+                key=lambda d: len(res_day_events[resource_id].get(d, {})),
+            )
+            violators.append((resource_id, extra_day, active))
+
+    if not violators:
+        return solution
+
+    resource_id, extra_day, active_days = rng.choice(violators)
+    events_on_extra = list(res_day_events[resource_id].get(extra_day, {}).values())
+    if not events_on_extra:
+        return solution
+
+    # Pick event E to move off the extra day.
+    se = rng.choice(events_on_extra)
+    dur_e = se.duration or 1
+    ev_e = event_by_id[se.event_ref]
+    res_e = frozenset(er.resource_ref for er in ev_e.resources if er.resource_ref)
+    base_e = time_positions.get(se.time_ref or "", 0)
+    slots_e = frozenset(
+        instance.times[base_e + d].id for d in range(dur_e) if base_e + d < n_times
+    )
+
+    # Build occupancy excluding E: resource -> set of occupied time_ids.
+    occ: dict[str, set[str]] = {}
+    for other in solution.events:
+        if other is se or other.time_ref is None:
+            continue
+        other_ev = event_by_id.get(other.event_ref)
+        if other_ev is None:
+            continue
+        base_o = time_positions.get(other.time_ref, 0)
+        dur_o = other.duration or 1
+        for r in (er.resource_ref for er in other_ev.resources if er.resource_ref):
+            for d in range(dur_o):
+                idx = base_o + d
+                if idx < n_times:
+                    occ.setdefault(r, set()).add(instance.times[idx].id)
+
+    # Build resource unavailability: resource_id -> set of unavailable time_ids.
+    # Required AvoidUnavailableTimesConstraint violations are hard, so the swap
+    # must not place a resource at an unavailable time.
+    resource_unavail: dict[str, set[str]] = {}
+    for c in instance.constraints:
+        if c.type != "AvoidUnavailableTimesConstraint" or not c.required:
+            continue
+        unavail_times = _unavailable_time_ids(instance, c)
+        for r in _resources_in_applies_to(instance, c.applies_to):
+            resource_unavail.setdefault(r, set()).update(unavail_times)
+
+    # Find feasible swap partners F on days where teacher is already busy.
+    # Restrict to same duration so valid-start guarantees carry over automatically.
+    already_busy = active_days - {extra_day}
+    candidates: list[SolutionEvent] = []
+    for f_se in solution.events:
+        if f_se is se or f_se.time_ref is None:
+            continue
+        if f_se.event_ref == se.event_ref:
+            continue  # never swap two pieces of the same event — always neutral
+        if time_to_day.get(f_se.time_ref) not in already_busy:
+            continue
+        dur_f = f_se.duration or 1
+        if dur_f != dur_e:
+            continue
+        f_ev = event_by_id.get(f_se.event_ref)
+        if f_ev is None:
+            continue
+        res_f = frozenset(er.resource_ref for er in f_ev.resources if er.resource_ref)
+        base_f = time_positions.get(f_se.time_ref, 0)
+        slots_f = frozenset(
+            instance.times[base_f + d].id for d in range(dur_f) if base_f + d < n_times
+        )
+        # E moves to slots_f: resources of E (not shared with F) must be free and available.
+        e_ok = not any(occ.get(r, set()) & slots_f for r in (res_e - res_f))
+        e_avail = not any(resource_unavail.get(r, set()) & slots_f for r in res_e)
+        # F moves to slots_e: resources of F must be free and available there.
+        f_ok = not any(occ.get(r, set()) & slots_e for r in res_f)
+        f_avail = not any(resource_unavail.get(r, set()) & slots_e for r in res_f)
+        if e_ok and e_avail and f_ok and f_avail:
+            candidates.append(f_se)
 
     if not candidates:
-        raise ValueError("no DistributeSplit violations to fix")
+        return solution
 
-    event_ref, target_dur, want_count = rng.choice(candidates)
-    event_def = event_by_id[event_ref]
-    pieces = groups.get(event_ref, [])
-    total_dur = sum(p.duration for p in pieces if p.duration is not None)
-    min_d, max_d = _split_duration_bounds(instance, event_def)
-
-    # Build new duration list with exactly want_count pieces of target_dur.
-    new_durs: list[int] = [target_dur] * want_count
-    remaining = total_dur - target_dur * want_count
-    if remaining < 0:
-        raise ValueError(
-            f"cannot fix split for {event_ref}: "
-            f"total={total_dur} < {want_count}×{target_dur}"
-        )
-    while remaining > 0:
-        take = min(remaining, max_d)
-        if take < min_d:
-            # Absorb the leftover into the last piece rather than leaving an
-            # illegally short fragment.
-            new_durs[-1] += remaining
-            break
-        new_durs.append(take)
-        remaining -= take
-
-    # Build the intermediate solution without this event's pieces, then place
-    # each new piece at a random valid start time.  SA decides acceptance, so
-    # the caller pays the cost of a bad placement -- but we stay O(1) per piece
-    # (a greedy total_cost scan was profiled at ~580 ms per call on BR-SM-00).
-    kept = [se for se in solution.events if se.event_ref != event_ref]
-
-    new_pieces: list[SolutionEvent] = []
-    for dur in new_durs:
-        cands = valid_start_time_ids(instance, dur)
-        time_ref = rng.choice(list(cands)) if cands else rng.choice([t.id for t in instance.times])
-        new_pieces.append(
-            SolutionEvent(event_ref=event_ref, time_ref=time_ref, duration=dur)
-        )
-
-    return replace(solution, events=kept + new_pieces)
+    f_se = rng.choice(candidates)
+    new_events = []
+    for e in solution.events:
+        if e is se:
+            new_events.append(replace(e, time_ref=f_se.time_ref))
+        elif e is f_se:
+            new_events.append(replace(e, time_ref=se.time_ref))
+        else:
+            new_events.append(e)
+    return replace(solution, events=new_events)
 
 
 def large_perturbation_move(

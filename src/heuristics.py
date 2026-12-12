@@ -15,6 +15,7 @@ from src.evaluator_ref import (
 from src.incremental import IncrementalEvaluator, Transaction
 from src.model import Instance, Solution, SolutionEvent
 from src.moves import (
+    fix_cluster_days_move,
     fix_distribute_split_move,
     kempe_chain_move,
     large_perturbation_move,
@@ -748,6 +749,18 @@ MANUAL_HEURISTICS: list[Heuristic] = [
         phase="soft",
         applicable=lambda inst: any(
             c.type == "DistributeSplitEventsConstraint" and not c.required
+            for c in inst.constraints
+        ),
+    ),
+    Heuristic(
+        id="fix_cluster_days",
+        name="Fix ClusterBusyTimes: move event off a teacher's extra day",
+        protected=True,
+        apply=lambda sol, inst, rng: fix_cluster_days_move(inst, sol, rng),
+        incremental_safe=False,
+        phase="soft",
+        applicable=lambda inst: any(
+            c.type == "ClusterBusyTimesConstraint" and not c.required
             for c in inst.constraints
         ),
     ),
