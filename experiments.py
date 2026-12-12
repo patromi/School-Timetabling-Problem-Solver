@@ -119,6 +119,9 @@ class RunResult:
     llm_op_calls: int = 0
     llm_op_improved: int = 0
     llm_op_failures: int = 0
+    # trace-driven LLM policy fields (--selector llm-policy); -1 = not applicable
+    policy_n_positive: int = -1
+    policy_n_rules: int = -1
 
 
 def _apply_preset(args: argparse.Namespace) -> None:
@@ -436,13 +439,14 @@ def _run_one(
                 salex_p0_hard,
                 salex_p0_soft,
             )
+            _warm_ucb = UCBSelector()
             _warm_best, _ = run_lahc(
                 instance,
                 initial,
                 rng,
                 max_iterations=_warm_iters,
                 max_seconds=_warm_secs,
-                selector=UCBSelector(),
+                selector=_warm_ucb,
                 acceptance=_warm_acc,
                 evaluation="incremental",
                 idle_limit=idle_limit,
@@ -452,14 +456,25 @@ def _run_one(
                 time_aware_reward=time_aware_reward,
                 reward_mode="binary",
                 trace_collector=_trace,
+                logger=logger,
                 on_progress=_on_progress,
                 progress_every=LOG_WINDOW_SIZE,
                 min_relative_improvement=MIN_RELATIVE_IMPROVEMENT,
                 seed=seed,
+                stats=run_stats,
             )
             _positive = _trace.positive_examples()
             _rules = induce_policy(_positive, [h.id for h in base_pool], rng)
-            _policy_sel = LLMPolicySelector(rules=_rules, fallback=UCBSelector())
+            if logger is not None:
+                logger.log_policy_induction(
+                    n_positive=len(_positive),
+                    n_rules=len(_rules),
+                    rules=[
+                        {"heuristic": r.heuristic_id, "n_conds": len(r.conditions)}
+                        for r in _rules
+                    ],
+                )
+            _policy_sel = LLMPolicySelector(rules=_rules, fallback=_warm_ucb)
             acceptance = _make_acceptance(
                 acceptance_name,
                 _main_secs or time_limit,
@@ -623,6 +638,8 @@ def _run_one(
         llm_op_calls=run_stats.llm_op_calls,
         llm_op_improved=run_stats.llm_op_improved,
         llm_op_failures=run_stats.llm_op_failures,
+        policy_n_positive=len(_positive) if selector_name == "llm-policy" else -1,
+        policy_n_rules=len(_rules) if selector_name == "llm-policy" else -1,
     )
 
 

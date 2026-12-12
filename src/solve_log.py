@@ -156,6 +156,21 @@ class SolveLogger:
         """Record an LLM heuristic removed after repeated failures (src.llm.guard)."""
         self._emit("llm_pool_drop", step=step, h_id=h_id, error=error)
 
+    def log_policy_induction(
+        self,
+        *,
+        n_positive: int,
+        n_rules: int,
+        rules: list[dict[str, object]],
+    ) -> None:
+        """Record LLM policy induction result (trace-driven pipeline, issue #99)."""
+        self._emit(
+            "policy_induction",
+            n_positive=n_positive,
+            n_rules=n_rules,
+            rules=rules,
+        )
+
     def log_perturbation_outcome(self, **fields: object) -> None:
         """Record what a perturbation led to (logged at the next perturbation
         or at the end of the run)."""
