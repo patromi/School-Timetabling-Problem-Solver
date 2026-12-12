@@ -183,6 +183,9 @@ def _make_selector(selector_name: str) -> "HeuristicSelector":
         return UCBSelector(alpha=float(selector_name.removeprefix("ucb-alpha=")))
     if selector_name.startswith("ucb-c="):
         return UCBSelector(c=float(selector_name.removeprefix("ucb-c=")))
+    if selector_name == "llm-policy":
+        # 3-phase pipeline: placeholder; _run_one replaces it with LLMPolicySelector
+        return UCBSelector()
     # ucb-preprocessing is handled in _run_one (needs instance access)
     return RandomSelector()
 
@@ -323,7 +326,6 @@ def _run_one(
     from pathlib import Path as _Path
 
     import src.lahc as lahc_module
-
     from src.construct import build_greedy, build_initial
     from src.cost import cost_by_constraint_type
     from src.evaluator_ref import evaluate_cost_components
@@ -412,34 +414,121 @@ def _run_one(
 
     t0 = time.monotonic()
     try:
-        best, _ = run_lahc(
-            instance,
-            initial,
-            rng,
-            max_iterations=iteration_budget if iteration_budget is not None else MAX_ITERATIONS,
-            max_seconds=None if iteration_budget is not None else time_limit,
-            selector=selector,
-            acceptance=acceptance,
-            evaluation="incremental",
-            on_progress=_on_progress,
-            progress_every=LOG_WINDOW_SIZE,
-            logger=logger,
-            idle_limit=idle_limit,
-            min_relative_improvement=MIN_RELATIVE_IMPROVEMENT,
-            select_perturbations=select_perturbations,
-            time_aware_reward=time_aware_reward,
-            # ucb-lex: UCB with the lexicographic reward (src.lahc.selector_reward)
-            reward_mode=reward_mode,
-            heuristics=base_pool,
-            perturbations=perturbations,
-            llm_enabled=llm_enabled,
-            llm_prompt_variant=llm_variant if llm_enabled else "a",
-            llm_trigger_multiplier=llm_trigger,
-            llm_stats=llm_stats,
-            llm_operators=llm_operators,
-            seed=seed,
-            stats=run_stats,
-        )
+        if selector_name == "llm-policy":
+            from src.llm.policy_induction import induce_policy
+            from src.selectors import LLMPolicySelector, UCBSelector
+            from src.trace_collector import TraceCollector
+
+            _WARM_FRAC = 0.15
+            if iteration_budget is not None:
+                _warm_iters = max(500, int(iteration_budget * _WARM_FRAC))
+                _main_iters = iteration_budget - _warm_iters
+                _warm_secs: float | None = None
+                _main_secs: float | None = None
+            else:
+                _warm_iters = MAX_ITERATIONS
+                _main_iters = MAX_ITERATIONS
+                _warm_secs = time_limit * _WARM_FRAC
+                _main_secs = time_limit * (1.0 - _WARM_FRAC)
+
+            _trace = TraceCollector()
+            _warm_acc = _make_acceptance(
+                acceptance_name,
+                _warm_secs or time_limit,
+                _warm_iters if iteration_budget is not None else None,
+                "ucb",
+                reheat,
+                untuned_sa,
+                salex_p0_hard,
+                salex_p0_soft,
+            )
+            _warm_best, _ = run_lahc(
+                instance,
+                initial,
+                rng,
+                max_iterations=_warm_iters,
+                max_seconds=_warm_secs,
+                selector=UCBSelector(),
+                acceptance=_warm_acc,
+                evaluation="incremental",
+                idle_limit=idle_limit,
+                heuristics=base_pool,
+                perturbations=perturbations,
+                select_perturbations=select_perturbations,
+                time_aware_reward=time_aware_reward,
+                reward_mode="binary",
+                trace_collector=_trace,
+                on_progress=_on_progress,
+                progress_every=LOG_WINDOW_SIZE,
+                min_relative_improvement=MIN_RELATIVE_IMPROVEMENT,
+                seed=seed,
+            )
+            _positive = _trace.positive_examples()
+            _rules = induce_policy(_positive, [h.id for h in base_pool], rng)
+            _policy_sel = LLMPolicySelector(rules=_rules, fallback=UCBSelector())
+            acceptance = _make_acceptance(
+                acceptance_name,
+                _main_secs or time_limit,
+                _main_iters if iteration_budget is not None else None,
+                "ucb",
+                reheat,
+                untuned_sa,
+                salex_p0_hard,
+                salex_p0_soft,
+            )
+            best, _ = run_lahc(
+                instance,
+                _warm_best,
+                rng,
+                max_iterations=_main_iters,
+                max_seconds=_main_secs,
+                selector=_policy_sel,
+                acceptance=acceptance,
+                evaluation="incremental",
+                idle_limit=idle_limit,
+                heuristics=base_pool,
+                perturbations=perturbations,
+                select_perturbations=select_perturbations,
+                time_aware_reward=time_aware_reward,
+                reward_mode="binary",
+                logger=logger,
+                on_progress=_on_progress,
+                progress_every=LOG_WINDOW_SIZE,
+                min_relative_improvement=MIN_RELATIVE_IMPROVEMENT,
+                seed=seed,
+                stats=run_stats,
+            )
+        else:
+            best, _ = run_lahc(
+                instance,
+                initial,
+                rng,
+                max_iterations=iteration_budget
+                if iteration_budget is not None
+                else MAX_ITERATIONS,
+                max_seconds=None if iteration_budget is not None else time_limit,
+                selector=selector,
+                acceptance=acceptance,
+                evaluation="incremental",
+                on_progress=_on_progress,
+                progress_every=LOG_WINDOW_SIZE,
+                logger=logger,
+                idle_limit=idle_limit,
+                min_relative_improvement=MIN_RELATIVE_IMPROVEMENT,
+                select_perturbations=select_perturbations,
+                time_aware_reward=time_aware_reward,
+                # ucb-lex: UCB with the lexicographic reward (src.lahc.selector_reward)
+                reward_mode=reward_mode,
+                heuristics=base_pool,
+                perturbations=perturbations,
+                llm_enabled=llm_enabled,
+                llm_prompt_variant=llm_variant if llm_enabled else "a",
+                llm_trigger_multiplier=llm_trigger,
+                llm_stats=llm_stats,
+                llm_operators=llm_operators,
+                seed=seed,
+                stats=run_stats,
+            )
     finally:
         if logger is not None:
             logger.flush()
@@ -942,7 +1031,7 @@ def main() -> None:
     )
     if args.iterations is not None:
         print(f"  Limit iteracji: {args.iterations}/run  Workers: {args.workers}")
-        print(f"  Szacowany czas całkowity: nieznany (tryb iteracyjny)")
+        print("  Szacowany czas całkowity: nieznany (tryb iteracyjny)")
     else:
         print(f"  Limit czasu: {args.time_limit:.0f}s/run  Workers: {args.workers}")
         est_wall = args.time_limit * total / args.workers
