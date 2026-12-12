@@ -89,6 +89,8 @@ def build_induction_prompt(
 _CONDITION_RE = re.compile(r"(f[1-8])\s*(<=|>=|<|>|==|!=)\s*([+-]?\d+(?:\.\d+)?)")
 _RULE_RE = re.compile(r"^\s*IF\s+(.+?)\s+THEN\s+(\S+)\s*$", re.IGNORECASE)
 
+_DEFAULT_TOP_K = 10
+
 
 def parse_rules(text: str) -> list[PolicyRule]:
     """Parse LLM output into PolicyRule objects; skip malformed lines silently.
@@ -112,6 +114,72 @@ def parse_rules(text: str) -> list[PolicyRule]:
     return rules
 
 
+def _rule_specificity(
+    rule: PolicyRule, matched: frozenset[int], examples: list[TraceEntry]
+) -> float:
+    """Precision of rule over training examples (0.0 when rule matches nothing)."""
+    if not matched:
+        return 0.0
+    correct = sum(1 for i in matched if examples[i].heuristic_id == rule.heuristic_id)
+    return correct / len(matched)
+
+
+def _diversity(candidate: frozenset[int], selected: list[frozenset[int]]) -> float:
+    """1 - max Jaccard overlap between candidate and any already-selected rule."""
+    if not selected:
+        return 1.0
+    return 1.0 - max(len(candidate & s) / max(1, len(candidate | s)) for s in selected)
+
+
+def _score_rules(
+    candidates: list[PolicyRule],
+    examples: list[TraceEntry],
+    k: int,
+) -> list[PolicyRule]:
+    """Select top-k rules by greedy scoring on three criteria.
+
+    Score = specificity + simplicity + diversity, evaluated greedily:
+
+    - specificity: precision of the rule over training examples.
+    - simplicity: fewer conditions → higher score (1 - cond_count/(max+1)).
+    - diversity: 1 - max Jaccard overlap with already-selected rules.
+    """
+    if not candidates:
+        return []
+    if not examples:
+        return candidates[:k]
+
+    matched: list[frozenset[int]] = [
+        frozenset(i for i, e in enumerate(examples) if rule.matches(e.features))
+        for rule in candidates
+    ]
+    specificity = [
+        _rule_specificity(r, matched[i], examples) for i, r in enumerate(candidates)
+    ]
+    max_conds = max(len(r.conditions) for r in candidates)
+    simplicity = [1.0 - len(r.conditions) / (max_conds + 1) for r in candidates]
+
+    selected: list[int] = []
+    sel_matched: list[frozenset[int]] = []
+
+    for _ in range(min(k, len(candidates))):
+        best_score = -1.0
+        best_i = -1
+        for i in range(len(candidates)):
+            if i in selected:
+                continue
+            score = specificity[i] + simplicity[i] + _diversity(matched[i], sel_matched)
+            if score > best_score:
+                best_score = score
+                best_i = i
+        if best_i == -1:
+            break
+        selected.append(best_i)
+        sel_matched.append(matched[best_i])
+
+    return [candidates[i] for i in selected]
+
+
 def induce_policy(
     examples: list[TraceEntry],
     heuristic_ids: list[str],
@@ -120,8 +188,12 @@ def induce_policy(
     max_tokens: int = DEFAULT_MAX_TOKENS,
     temperature: float = 0.3,
     use_cache: bool = True,
+    top_k: int = _DEFAULT_TOP_K,
 ) -> list[PolicyRule]:
     """Call the LLM to induce IF-THEN policy rules from positive trace examples.
+
+    Rules are scored by specificity, simplicity and diversity; the top-k are
+    returned (Nguyen 2026 / GECCO, Algorithm 1 line 22).
 
     Returns an empty list when examples is empty or the LLM response contains
     no parseable rules.
@@ -136,4 +208,5 @@ def induce_policy(
         max_tokens=max_tokens,
         use_cache=use_cache,
     )
-    return parse_rules(response.content)
+    rules = parse_rules(response.content)
+    return _score_rules(rules, examples, top_k)

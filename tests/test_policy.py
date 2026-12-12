@@ -1,13 +1,12 @@
-"""Tests for LLMPolicySelector (selectors.py) and parse_rules (llm/policy_induction.py)."""
+"""Tests for LLMPolicySelector, parse_rules, and _score_rules."""
 
 import random
 
 import pytest
-
 from src.heuristics import Heuristic
-from src.llm.policy_induction import parse_rules
+from src.llm.policy_induction import _score_rules, parse_rules
 from src.selectors import LLMPolicySelector, PolicyRule, RandomSelector
-from src.trace_collector import TraceFeatures
+from src.trace_collector import TraceEntry, TraceFeatures
 
 
 def _h(h_id: str) -> Heuristic:
@@ -65,9 +64,7 @@ class TestPolicyRule:
 
 
 class TestLLMPolicySelector:
-    def _make_selector(
-        self, rules: list[PolicyRule]
-    ) -> LLMPolicySelector:
+    def _make_selector(self, rules: list[PolicyRule]) -> LLMPolicySelector:
         return LLMPolicySelector(rules=rules, fallback=RandomSelector())
 
     def test_first_matching_rule_wins(self) -> None:
@@ -142,10 +139,7 @@ class TestParseRules:
         assert rules[0].conditions[1] == ("f4", "==", 0.0)
 
     def test_multiple_rules(self) -> None:
-        text = (
-            "IF f1 >= 100.0 THEN repair_clash\n"
-            "IF f7 < 0.2 THEN swap_events\n"
-        )
+        text = "IF f1 >= 100.0 THEN repair_clash\nIF f7 < 0.2 THEN swap_events\n"
         rules = parse_rules(text)
         assert len(rules) == 2
 
@@ -174,3 +168,84 @@ class TestParseRules:
         rules = parse_rules("IF f4 == 0 THEN repair_clash")
         assert len(rules) == 1
         assert rules[0].conditions[0][2] == pytest.approx(0.0)
+
+
+def _make_entry(f1: float, heuristic_id: str) -> TraceEntry:
+    features = TraceFeatures(
+        f1=f1, f2=5000.0, f3=4800.0, f4=0.0, f5=3.0, f6=10.0, f7=0.3, f8=0.96
+    )
+    return TraceEntry(
+        iteration=1,
+        features=features,
+        heuristic_id=heuristic_id,
+        delta_cost=-1.0,
+        accepted=True,
+        current_cost=5000.0,
+        best_cost=4800.0,
+    )
+
+
+class TestScoreRules:
+    def test_returns_top_k(self) -> None:
+        rules = [PolicyRule([("f1", ">=", float(i))], f"h{i}") for i in range(5)]
+        examples = [_make_entry(50.0, "h0")]
+        result = _score_rules(rules, examples, k=3)
+        assert len(result) == 3
+
+    def test_empty_candidates_returns_empty(self) -> None:
+        assert _score_rules([], [_make_entry(1.0, "x")], k=5) == []
+
+    def test_no_examples_returns_first_k(self) -> None:
+        rules = [PolicyRule([("f1", ">=", float(i))], f"h{i}") for i in range(5)]
+        result = _score_rules(rules, [], k=3)
+        assert result == rules[:3]
+
+    def test_k_larger_than_candidates_returns_all(self) -> None:
+        rules = [PolicyRule([("f1", ">=", 1.0)], "repair_clash")]
+        result = _score_rules(rules, [_make_entry(50.0, "repair_clash")], k=10)
+        assert len(result) == 1
+
+    def test_prefers_high_specificity(self) -> None:
+        # rule_a: all 10 matched examples use correct heuristic → specificity 1.0
+        # rule_b: same conditions, wrong heuristic → specificity 0.0
+        examples = [_make_entry(50.0, "repair_clash") for _ in range(10)]
+        rule_a = PolicyRule([("f1", ">=", 1.0)], "repair_clash")
+        rule_b = PolicyRule([("f1", ">=", 1.0)], "swap_events")
+        result = _score_rules([rule_a, rule_b], examples, k=1)
+        assert result[0].heuristic_id == "repair_clash"
+
+    def test_prefers_simpler_rule(self) -> None:
+        # rule_a: 1 condition, rule_b: 3 conditions — same specificity, same coverage
+        examples = [_make_entry(50.0, "repair_clash") for _ in range(5)]
+        rule_simple = PolicyRule([("f1", ">=", 1.0)], "repair_clash")
+        rule_complex = PolicyRule(
+            [("f1", ">=", 1.0), ("f2", ">=", 1.0), ("f3", ">=", 1.0)], "repair_clash"
+        )
+        result = _score_rules([rule_simple, rule_complex], examples, k=1)
+        assert len(result[0].conditions) == 1
+
+    def test_diversity_avoids_redundant_rules(self) -> None:
+        # rule_a and rule_b cover identical examples (same conditions).
+        # rule_c covers disjoint examples.
+        # After picking rule_a, rule_c should beat rule_b (diversity advantage).
+        examples_low = [_make_entry(5.0, "repair_clash") for _ in range(5)]
+        examples_high = [_make_entry(150.0, "swap_events") for _ in range(5)]
+        examples = examples_low + examples_high
+
+        rule_a = PolicyRule([("f1", "<", 10.0)], "repair_clash")
+        rule_b = PolicyRule([("f1", "<", 10.0)], "repair_clash")  # identical coverage
+        rule_c = PolicyRule([("f1", ">=", 100.0)], "swap_events")  # disjoint coverage
+
+        result = _score_rules([rule_a, rule_b, rule_c], examples, k=2)
+        heuristics = {r.heuristic_id for r in result}
+        assert "repair_clash" in heuristics
+        assert "swap_events" in heuristics
+
+    def test_rule_matching_no_examples_gets_zero_specificity(self) -> None:
+        # rule_a matches no examples → specificity 0.0, still parseable
+        # rule_b matches all → specificity 1.0 → should be preferred
+        examples = [_make_entry(5.0, "repair_clash")]
+        rule_a = PolicyRule([("f1", ">=", 1000.0)], "repair_clash")  # never matches
+        rule_b = PolicyRule([("f1", ">=", 1.0)], "repair_clash")  # always matches
+        result = _score_rules([rule_a, rule_b], examples, k=1)
+        assert result[0] is rule_b
