@@ -310,6 +310,7 @@ def _run_one(
     tuned: dict[str, Any] | None = None,
     salex_p0_hard: float | None = None,
     salex_p0_soft: float | None = None,
+    save_xml_dir: "str | None" = None,
 ) -> RunResult:
     """Run one solver configuration. Imports inside so ProcessPoolExecutor
     can spawn cleanly without pickling the module-level state.
@@ -441,6 +442,19 @@ def _run_one(
 
     elapsed = time.monotonic() - t0
     inf1, obj1 = evaluate_cost_components(instance, best)
+
+    if save_xml_dir is not None and inf1 == 0:
+        from src.xml_writer import render_archive_with_solution_groups, extract_instance_archive
+        from src.model import SolutionGroup
+        xml_dir = _Path(save_xml_dir)
+        xml_dir.mkdir(parents=True, exist_ok=True)
+        xml_name = f"{instance_id}_{selector_name}_{acceptance_name}_seed{seed:02d}_obj{obj1}.xml"
+        single_xml = extract_instance_archive(archive_text, instance_id)
+        group = SolutionGroup(id=f"{selector_name}_{instance_id}_seed{seed}", solutions=[best])
+        (xml_dir / xml_name).write_text(
+            render_archive_with_solution_groups(single_xml, [group]),
+            encoding="utf-8",
+        )
 
     llm_calls = llm_stats.total_calls if llm_stats else 0
     llm_candidates_gen = llm_stats.candidates_generated if llm_stats else 0
@@ -669,6 +683,17 @@ def main() -> None:
             "Nadpisuje p0_soft w LexicographicSAAcceptance (sa-lex). "
             "Domyślnie None = wartość z klasy (0.30). "
             "Użyj np. 0.50 dla instancji zdominowanych przez koszt miękki."
+        ),
+    )
+    parser.add_argument(
+        "--save-xml",
+        type=str,
+        default=None,
+        dest="save_xml",
+        metavar="DIR",
+        help=(
+            "Katalog do zapisu rozwiązań XML. Zapisuje tylko wykonalne (inf=0). "
+            "Nazwa pliku: <instance>_<selector>_<acceptance>_seed<N>_obj<M>.xml"
         ),
     )
     parser.add_argument("--seeds", nargs="+", type=int, default=DEFAULT_SEEDS)
@@ -944,6 +969,7 @@ def main() -> None:
                 tuned_configs.get(sel),
                 args.salex_p0_hard,
                 args.salex_p0_soft,
+                args.save_xml,
             ): (inst, sel, acc, seed, llm, llm_op)
             for inst, sel, acc, seed, llm, llm_op in jobs
         }
