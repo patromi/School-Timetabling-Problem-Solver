@@ -19,7 +19,7 @@
 #   EXP_SEEDS="0 1 2" EXP_ITERS=1000000 sbatch --export=ALL scripts/slurm_br_sm_warmstart.sh
 
 #SBATCH -J br_sm_warmstart
-#SBATCH -p obl
+#SBATCH -p pmem
 #SBATCH --exclusive
 #SBATCH --mem 0
 #SBATCH -t 5:00:00
