@@ -76,6 +76,7 @@ run_bg() {
         --tuned none \
         --log-dir "$LOGS/$name" \
         --output "$OUT/${name}.csv" \
+        --save-xml "$OUT/xml_${name}" \
         --resume \
         "$@" \
         > "$OUT/${name}.log" 2>&1 &
