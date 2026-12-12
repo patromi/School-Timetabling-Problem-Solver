@@ -19,8 +19,8 @@
 
 #SBATCH -J nl_kp03
 #SBATCH -p obl
-#SBATCH --exclusive
-#SBATCH --mem 0
+#SBATCH --nodes=1
+#SBATCH --ntasks=40
 #SBATCH -t 48:00:00
 #SBATCH -o slurm_nl_kp03_%j.out
 #SBATCH -e slurm_nl_kp03_%j.err
