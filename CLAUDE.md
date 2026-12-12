@@ -196,7 +196,11 @@ Pracuj etapami. Przed rozpoczęciem etapu przedstaw krótki plan plików i inter
 >   prompt z pozytywnymi przykładami (format CSV, max 50), wysyła do LLM i parsuje odpowiedź do
 >   listy `PolicyRule`. Format reguły: `IF f1 >= 100.0 AND f4 == 0.0 THEN repair_clash` — dowolna
 >   liczba warunków na cechach f1–f8, operatory `< <= > >= == !=`. Parser (`parse_rules`) ignoruje
->   błędne linie po cichu.
+>   błędne linie po cichu. Po parsowaniu `_score_rules(candidates, examples, top_k=10)` rankuje
+>   i wybiera top-k reguł metodą greedy scoring (Algorithm 1 linia 22 w Nguyen 2026): wynik każdej
+>   reguły to suma `specificity` (precision na przykładach treningowych) + `simplicity`
+>   (1 − liczba_warunków/(max+1)) + `diversity` (1 − max Jaccard overlap z już wybranymi regułami);
+>   diversity wymusza pokrycie różnych regionów przestrzeni stanów.
 > - **Faza 3 — wykonanie reguł (85% budżetu):** `LLMPolicySelector` (`src/selectors.py`) wykonuje
 >   reguły w kolejności; pierwsza pasująca i dostępna w puli → zwraca heurystykę; brak dopasowania →
 >   `fallback.select()` (domyślnie nowy `UCBSelector`). `update()` zawsze deleguje do fallback.
@@ -204,7 +208,7 @@ Pracuj etapami. Przed rozpoczęciem etapu przedstaw krótki plan plików i inter
 > Nowe moduły: `src/trace_collector.py`, `src/llm/policy_induction.py`. Nowe klasy w
 > `src/selectors.py`: `PolicyRule` (dataclass z `matches(features)`), `LLMPolicySelector`.
 > Testy: `tests/test_trace_collector.py` (11 testów, 100% pokrycia), `tests/test_policy.py`
-> (23 testy: PolicyRule, LLMPolicySelector, parse_rules). Uruchomienie:
+> (31 testów: PolicyRule, LLMPolicySelector, parse_rules, _score_rules). Uruchomienie:
 > `uv run python experiments.py --selectors llm-policy --workers 1`.
 
 Zaimplementowane etapy 1–7 oraz rozszerzenie trace-driven (issue #99). Pętla solvera działa w
@@ -329,8 +333,10 @@ Module responsibilities inside `src/`:
   do wstrzykiwania `TraceFeatures` z pętli solvera przed każdym `select()`).
 - `llm/policy_induction.py` — `build_induction_prompt` (formatuje pozytywne przykłady jako CSV,
   buduje prompt systemowy + użytkownika), `parse_rules` (regex parser linii `IF … THEN …`),
-  `induce_policy` (wywołuje LLM via `client.call()`, zwraca `list[PolicyRule]`). Używany w fazie 2
-  pipeline'u `--selector llm-policy`.
+  `_score_rules(candidates, examples, k)` (greedy top-k: specificity + simplicity + diversity;
+  odpowiednik Algorithm 1 linia 22 z Nguyen 2026), `induce_policy` (wywołuje LLM via `client.call()`,
+  parsuje wynik, wywołuje `_score_rules`, zwraca `list[PolicyRule]`; parametr `top_k=10`).
+  Używany w fazie 2 pipeline'u `--selector llm-policy`.
 - `validator.py` — runs HSEval (local binary, WSL or the `khe-validator` Docker image) on an exported solution;
   `HSEvalResult` carries exact infeasibility/objective and `constraint_costs` per constraint.
 - `xml_writer.py` — renders `Solution`/`SolutionGroup` back into XHSTT-compliant XML, and can slice a single
