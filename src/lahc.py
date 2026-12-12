@@ -727,7 +727,8 @@ def run_lahc(  # noqa: C901 — solver loop; complexity is inherent to the algor
         else:
             _trace_features = None
         solver_state = solver_state_now()
-
+        if hasattr(selector, "set_features"):
+            selector.set_features(_trace_features)
         heuristic = selector.select(selectable, rng, state=solver_state)
         move_failed = False
         move_start = time.perf_counter()
