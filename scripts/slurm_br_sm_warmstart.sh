@@ -34,7 +34,7 @@ SEEDS="${EXP_SEEDS:-$(seq -s' ' 0 29)}"
 ITERS="${EXP_ITERS:-5000000}"
 WORKERS="${EXP_WORKERS:-30}"
 
-BEST_XML="$PROJ/data/results/br_sm_long/br_sm_long/xml_long_1M/BR-SM-00_ucb-discounted_sa-lex_seed27_obj115.xml"
+BEST_XML="$PROJ/data/results/br_sm_long/xml_long_1M/BR-SM-00_ucb-discounted_sa-lex_seed27_obj115.xml"
 OUT="$PROJ/data/results/br_sm_warmstart"
 LOGS="$PROJ/data/logs_br_sm_warmstart"
 
