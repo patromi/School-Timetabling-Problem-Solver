@@ -210,6 +210,16 @@ Pracuj etapami. Przed rozpoczęciem etapu przedstaw krótki plan plików i inter
 > Testy: `tests/test_trace_collector.py` (11 testów, 100% pokrycia), `tests/test_policy.py`
 > (31 testów: PolicyRule, LLMPolicySelector, parse_rules, _score_rules). Uruchomienie:
 > `uv run python experiments.py --selectors llm-policy --workers 1`.
+>
+> **Poprawki (12.12.2026):**
+> - Warm-up UCBSelector jest przekazywany jako `fallback` do `LLMPolicySelector` zamiast
+>   świeżego obiektu — Q-values nauczone w fazie 1 są reużywane w fazie 3 gdy żadna reguła
+>   nie pasuje.
+> - Warm-up `run_lahc` otrzymuje `logger=logger` i `stats=run_stats` — iteracje warm-up
+>   trafiają do `.jsonl` i statystyki run są akumulowane od początku.
+> - `SolveLogger.log_policy_induction()` emituje event `policy_induction` z `n_positive`,
+>   `n_rules` i kompaktową listą reguł (heuristic + n_conds per reguła). `RunResult` dostał
+>   pola `policy_n_positive` / `policy_n_rules` (domyślnie -1 dla innych selektorów).
 
 Zaimplementowane etapy 1–7 oraz rozszerzenie trace-driven (issue #99). Pętla solvera działa w
 `src/lahc.py` (`run_lahc`) z wymiennym kryterium akceptacji (`src/acceptance.py`; domyślnie SA),
