@@ -180,18 +180,40 @@ Pracuj etapami. Przed rozpoczęciem etapu przedstaw krótki plan plików i inter
 > (a 4, b 6, rag 7 na 10), a operatory ruchów nie poprawiły planu ani razu (naprawiają tylko naruszenia
 > twarde, a dostrojony solver często dochodzi do planu wykonalnego przed pierwszą stagnacją).
 
-Obecnie zaimplementowany pipeline to construct + Late Acceptance Hill Climbing (LAHC), czyli **etap
-przejściowy sprzed powyższej specyfikacji** — nie ma jeszcze selektora RL (Etap 6) ani generatora LLM
-(Etap 7); akceptacja kandydatów działa wg reguły LAHC (Burke & Bykov), nie symulowanego wyżarzania z
-Etapu 5 powyżej. Kontrakt heurystyk `apply(solution, instance, rng)` z Etapu 4 **jest już
-zaimplementowany** (`src/heuristics.py`, `MANUAL_HEURISTICS`, 8 operatorów) i podłączony do pętli LAHC.
-Delta evaluation (Etap 3) zastała w pełni zaimplementowana w module `src/incremental.py` (jako 
-stanowy silnik transakcyjny `IncrementalEvaluator`) i **jest podłączona jako domyślny tryb pracy**
-solvera w pętli `lahc.py`.
-Struktura kodu (w tym rozbicie `evaluator_ref` i `html_report` na odpowiednie pakiety) 
-odzwierciedla wykonany w całości plan refaktoryzacji z 6 września.
-Sekcje poniżej opisują *ten* istniejący kod, żeby móc się w nim poruszać — traktuj powyższą specyfikację
-etapów jako docelową mapę drogową do realizacji, nie jako opis obecnego stanu.
+> **Trace-Driven LLM-ALNS (12.12.2026, issue #99, branch `issue#99-trace-driven-llm-policy`).**
+> Implementacja podejścia Nguyen 2026 / GECCO jako nowy selektor `--selector llm-policy` w
+> `experiments.py`. Pipeline 3-fazowy:
+> - **Faza 1 — zbieranie śladów (15% budżetu):** solver z UCBSelector + `TraceCollector`
+>   (`src/trace_collector.py`). Każda iteracja głównej pętli (`run_lahc`) rejestruje `TraceEntry`
+>   ze stanem solvera zakodowanym jako `TraceFeatures` (8 cech: f1 stagnacja, f2 koszt bieżący,
+>   f3 koszt best, f4 infeasibility, f5 liczba typów z kosztem > 0, f6 std-dev kosztów per typ,
+>   f7 ostatni success rate, f8 best/current ratio) + wybraną heurystyką, delta_cost i flagą akceptacji.
+>   `TraceCollector.positive_examples()` filtruje wpisy z bezpośrednią poprawą lub poprawą w oknie
+>   lookahead=10. `run_lahc` otrzymał parametr `trace_collector: TraceCollector | None`.
+>   Przed każdym `selector.select()` `lahc.py` woła `selector.set_features(_trace_features)`, co
+>   przekazuje cechy do `LLMPolicySelector` bez zmiany sygnatury Protokołu.
+> - **Faza 2 — indukcja reguł (offline):** `induce_policy()` (`src/llm/policy_induction.py`) buduje
+>   prompt z pozytywnymi przykładami (format CSV, max 50), wysyła do LLM i parsuje odpowiedź do
+>   listy `PolicyRule`. Format reguły: `IF f1 >= 100.0 AND f4 == 0.0 THEN repair_clash` — dowolna
+>   liczba warunków na cechach f1–f8, operatory `< <= > >= == !=`. Parser (`parse_rules`) ignoruje
+>   błędne linie po cichu.
+> - **Faza 3 — wykonanie reguł (85% budżetu):** `LLMPolicySelector` (`src/selectors.py`) wykonuje
+>   reguły w kolejności; pierwsza pasująca i dostępna w puli → zwraca heurystykę; brak dopasowania →
+>   `fallback.select()` (domyślnie nowy `UCBSelector`). `update()` zawsze deleguje do fallback.
+>
+> Nowe moduły: `src/trace_collector.py`, `src/llm/policy_induction.py`. Nowe klasy w
+> `src/selectors.py`: `PolicyRule` (dataclass z `matches(features)`), `LLMPolicySelector`.
+> Testy: `tests/test_trace_collector.py` (11 testów, 100% pokrycia), `tests/test_policy.py`
+> (23 testy: PolicyRule, LLMPolicySelector, parse_rules). Uruchomienie:
+> `uv run python experiments.py --selectors llm-policy --workers 1`.
+
+Zaimplementowane etapy 1–7 oraz rozszerzenie trace-driven (issue #99). Pętla solvera działa w
+`src/lahc.py` (`run_lahc`) z wymiennym kryterium akceptacji (`src/acceptance.py`; domyślnie SA),
+kontekstowym selektorem UCB (`src/selectors.py`), ewaluacją przyrostową (`src/incremental.py`) i
+opcjonalnym zbieraniem śladów (`src/trace_collector.py`). Generator LLM działa online
+(`src/llm/pool.py`, `--llm-variants`) oraz w trybie policy induction offline
+(`src/llm/policy_induction.py`, `--selector llm-policy`). Sekcje poniżej opisują architekturę
+modułów.
 
 ## Commands
 
@@ -282,7 +304,13 @@ Module responsibilities inside `src/`:
 - `moves.py` — local-search moves (`time_reassign_move`, `time_swap_move`, `resource_reassign_move`) used by
   LAHC. Each returns a *new* `Solution` built via `dataclasses.replace` + structural sharing rather than a deep
   copy — deep-copying the whole solution was profiled as a major hot spot on large instances.
-- `lahc.py` — Late Acceptance Hill Climbing search loop (Burke & Bykov).
+- `lahc.py` — główna pętla lokalnego przeszukiwania (`run_lahc`). Nazwa historyczna (LAHC); od
+  18.10.2026 domyślne kryterium to SA (`SimulatedAnnealingAcceptance`). Parametr
+  `trace_collector: TraceCollector | None` włącza zbieranie śladów; przed każdym `select()` woła
+  `selector.set_features(_trace_features)` gdy selektor to wspiera (Trace-Driven, issue #99).
+- `trace_collector.py` — `TraceFeatures` (8 cech stanu), `compute_features`, `TraceEntry`,
+  `TraceCollector` z filtrowaniem pozytywnych przykładów (direct + lookahead). Używany w fazie
+  warm-up pipeline'u `--selector llm-policy`.
 - `evaluator_ref/` — the reference cost evaluator (package): one `_evaluate_*_constraint` function per XHSTT
   constraint type (`constraints.py`), dispatched by `evaluate_constraint`; `total_cost` combines them
   lexicographically (`infeasibility * 1_000_000 + objective`, so any Required-constraint violation dominates all
@@ -294,6 +322,15 @@ Module responsibilities inside `src/`:
   keyed off `id(instance)` (via an in-process `_INSTANCE_REGISTRY`) to avoid recomputing static per-instance
   data (event group membership, valid start times, etc.) on every evaluation — these functions get called
   hundreds of thousands of times per LAHC run.
+- `selectors.py` — `HeuristicSelector` Protocol + implementacje: `RandomSelector`,
+  `EpsilonGreedySelector`, `UCBSelector` (kontekstowy, 6 stanów), `DiscountedUCBSelector` (gamma).
+  Od issue #99: `PolicyRule` (dataclass; `conditions: list[tuple[str,str,float]]`, `matches(features)`)
+  i `LLMPolicySelector` (wykonuje reguły IF-THEN, fallback do dowolnego selektora, `set_features()`
+  do wstrzykiwania `TraceFeatures` z pętli solvera przed każdym `select()`).
+- `llm/policy_induction.py` — `build_induction_prompt` (formatuje pozytywne przykłady jako CSV,
+  buduje prompt systemowy + użytkownika), `parse_rules` (regex parser linii `IF … THEN …`),
+  `induce_policy` (wywołuje LLM via `client.call()`, zwraca `list[PolicyRule]`). Używany w fazie 2
+  pipeline'u `--selector llm-policy`.
 - `validator.py` — runs HSEval (local binary, WSL or the `khe-validator` Docker image) on an exported solution;
   `HSEvalResult` carries exact infeasibility/objective and `constraint_costs` per constraint.
 - `xml_writer.py` — renders `Solution`/`SolutionGroup` back into XHSTT-compliant XML, and can slice a single
