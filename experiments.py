@@ -317,6 +317,7 @@ def _run_one(
     salex_p0_hard: float | None = None,
     salex_p0_soft: float | None = None,
     save_xml_dir: "str | None" = None,
+    initial_xml: "str | None" = None,
 ) -> RunResult:
     """Run one solver configuration. Imports inside so ProcessPoolExecutor
     can spawn cleanly without pickling the module-level state.
@@ -342,8 +343,13 @@ def _run_one(
     instance = next(i for i in instances if i.id == instance_id)
 
     rng = random.Random(seed)
-    build = build_greedy if construct == "greedy" else build_initial
-    initial = build(instance, rng)
+    if initial_xml is not None:
+        from src.parser import parse_solution_groups
+        soln_groups = parse_solution_groups(_Path(initial_xml).read_text(encoding="utf-8"))
+        initial = soln_groups[0].solutions[0]
+    else:
+        build = build_greedy if construct == "greedy" else build_initial
+        initial = build(instance, rng)
     inf0, obj0 = evaluate_cost_components(instance, initial)
 
     base_pool = [h for h in MANUAL_HEURISTICS if h.id not in exclude_heuristics]
@@ -802,6 +808,18 @@ def main() -> None:
             "Nazwa pliku: <instance>_<selector>_<acceptance>_seed<N>_obj<M>.xml"
         ),
     )
+    parser.add_argument(
+        "--initial-xml",
+        type=str,
+        default=None,
+        dest="initial_xml",
+        metavar="FILE",
+        help=(
+            "Załaduj rozwiązanie startowe z pliku XML (XHSTT) zamiast budować od zera. "
+            "Wszystkie seedy zaczynają od tego samego rozwiązania. "
+            "Użyj np. z najlepszym wykonalnym wynikiem żeby budżet szedł wyłącznie na soft."
+        ),
+    )
     parser.add_argument("--seeds", nargs="+", type=int, default=DEFAULT_SEEDS)
     parser.add_argument(
         "--time-limit",
@@ -1076,6 +1094,7 @@ def main() -> None:
                 args.salex_p0_hard,
                 args.salex_p0_soft,
                 args.save_xml,
+                args.initial_xml,
             ): (inst, sel, acc, seed, llm, llm_op)
             for inst, sel, acc, seed, llm, llm_op in jobs
         }
