@@ -6,6 +6,7 @@ from functools import cache
 from src.evaluator_ref import (
     _INSTANCE_REGISTRY,
     _event_group_members,
+    _event_point_counts,
     _events_in_applies_to,
     _preferred_time_ids,
     _referenced_ids,
@@ -805,6 +806,96 @@ def split_resize_move(
         )
 
     kept = [se for se in solution.events if se.event_ref != event_ref]
+    return replace(solution, events=kept + new_pieces)
+
+
+def fix_distribute_split_move(
+    instance: Instance, solution: Solution, rng: random.Random
+) -> Solution:
+    """Soft-phase targeted move: finds an event violating a
+    DistributeSplitEventsConstraint and re-splits it so it has the required
+    number of pieces with the target duration.
+
+    Picks one violating event at random, builds a new split that satisfies
+    the constraint's Duration/Minimum/Maximum, and assigns random valid start
+    times to the new pieces.  SA decides acceptance.
+
+    Raises ValueError if the instance has no DistributeSplitEventsConstraint
+    soft constraints, or if there are currently no violations (all satisfied)."""
+    _split_duration_bounds, _split_durations = _get_split_helpers()
+
+    dist_cs = [
+        c
+        for c in instance.constraints
+        if c.type == "DistributeSplitEventsConstraint" and not c.required
+    ]
+    if not dist_cs:
+        raise ValueError("no soft DistributeSplitEventsConstraint in instance")
+
+    groups: dict[str, list[SolutionEvent]] = {}
+    for se in solution.events:
+        groups.setdefault(se.event_ref, []).append(se)
+
+    event_by_id = {e.id: e for e in instance.events}
+
+    # Collect (event, target_dur, want_count) for every violating event.
+    candidates: list[tuple[str, int, int]] = []
+    for c in dist_cs:
+        target_dur = int(c.params["Duration"])
+        min_count = int(c.params.get("Minimum", 0))
+        max_count = int(c.params.get("Maximum", 10**9))
+        points = _event_point_counts(instance, c.applies_to)
+        for event in instance.events:
+            if points.get(event.id, 0) == 0:
+                continue
+            pieces = groups.get(event.id, [])
+            count = sum(1 for p in pieces if p.duration == target_dur)
+            if count < min_count:
+                candidates.append((event.id, target_dur, min_count))
+            elif count > max_count:
+                candidates.append((event.id, target_dur, max_count))
+
+    if not candidates:
+        raise ValueError("no DistributeSplit violations to fix")
+
+    event_ref, target_dur, want_count = rng.choice(candidates)
+    event_def = event_by_id[event_ref]
+    pieces = groups.get(event_ref, [])
+    total_dur = sum(p.duration for p in pieces if p.duration is not None)
+    min_d, max_d = _split_duration_bounds(instance, event_def)
+
+    # Build new duration list with exactly want_count pieces of target_dur.
+    new_durs: list[int] = [target_dur] * want_count
+    remaining = total_dur - target_dur * want_count
+    if remaining < 0:
+        raise ValueError(
+            f"cannot fix split for {event_ref}: "
+            f"total={total_dur} < {want_count}×{target_dur}"
+        )
+    while remaining > 0:
+        take = min(remaining, max_d)
+        if take < min_d:
+            # Absorb the leftover into the last piece rather than leaving an
+            # illegally short fragment.
+            new_durs[-1] += remaining
+            break
+        new_durs.append(take)
+        remaining -= take
+
+    # Build the intermediate solution without this event's pieces, then place
+    # each new piece at a random valid start time.  SA decides acceptance, so
+    # the caller pays the cost of a bad placement -- but we stay O(1) per piece
+    # (a greedy total_cost scan was profiled at ~580 ms per call on BR-SM-00).
+    kept = [se for se in solution.events if se.event_ref != event_ref]
+
+    new_pieces: list[SolutionEvent] = []
+    for dur in new_durs:
+        cands = valid_start_time_ids(instance, dur)
+        time_ref = rng.choice(list(cands)) if cands else rng.choice([t.id for t in instance.times])
+        new_pieces.append(
+            SolutionEvent(event_ref=event_ref, time_ref=time_ref, duration=dur)
+        )
+
     return replace(solution, events=kept + new_pieces)
 
 

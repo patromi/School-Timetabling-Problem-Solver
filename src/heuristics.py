@@ -15,6 +15,7 @@ from src.evaluator_ref import (
 from src.incremental import IncrementalEvaluator, Transaction
 from src.model import Instance, Solution, SolutionEvent
 from src.moves import (
+    fix_distribute_split_move,
     kempe_chain_move,
     large_perturbation_move,
     resource_reassign_move,
@@ -37,6 +38,12 @@ class Heuristic:
     incremental evaluator needs. It defaults to False so that anything
     registered later (notably LLM-generated heuristics, Etap 7) is scored by
     full evaluation unless it has been shown to hold.
+
+    `phase` declares which solver phase the heuristic is active in:
+      "hard"  — only when infeasibility > 0 (e.g. repair operators)
+      "soft"  — only when infeasibility == 0 (e.g. soft-constraint fixers)
+      "both"  — always active (default; general-purpose operators)
+    run_lahc filters the selectable pool per step based on current_inf.
     """
 
     id: str
@@ -45,6 +52,7 @@ class Heuristic:
     apply: Callable[[Solution, Instance, random.Random], Solution]
     incremental_safe: bool = False
     source: str = "manual"  # "manual" | "llm_fresh" | "llm_replay"
+    phase: str = "both"  # "hard" | "soft" | "both"
     # Optional faster path: the same operator, given the solver's
     # IncrementalEvaluator positioned on `solution`, so it can score its
     # candidate times with probe() instead of building an evaluator from
@@ -654,6 +662,7 @@ MANUAL_HEURISTICS: list[Heuristic] = [
         apply_with_evaluator=lambda sol, inst, rng, ev: repair_hard_violation(
             sol, inst, rng, max_probe=_FAST_MAX_PROBE, evaluator=ev
         ),
+        phase="hard",
     ),
     Heuristic(
         id="repair_clash",
@@ -666,6 +675,7 @@ MANUAL_HEURISTICS: list[Heuristic] = [
         apply_with_evaluator=lambda sol, inst, rng, ev: repair_clash(
             sol, inst, rng, max_probe=_FAST_MAX_PROBE, evaluator=ev
         ),
+        phase="hard",
     ),
     Heuristic(
         id="resource_reassign",
@@ -673,6 +683,7 @@ MANUAL_HEURISTICS: list[Heuristic] = [
         protected=True,
         apply=resource_reassign,
         incremental_safe=True,
+        phase="hard",
     ),
     Heuristic(
         id="kempe_chain",
@@ -727,6 +738,18 @@ MANUAL_HEURISTICS: list[Heuristic] = [
         apply=lambda sol, inst, rng: split_resize_move(inst, sol, rng),
         incremental_safe=False,
         applicable=lambda inst: _has_resizable_event(inst),
+    ),
+    Heuristic(
+        id="fix_distribute_split",
+        name="Fix DistributeSplitEvents: re-split a violating event to target duration",
+        protected=True,
+        apply=lambda sol, inst, rng: fix_distribute_split_move(inst, sol, rng),
+        incremental_safe=False,
+        phase="soft",
+        applicable=lambda inst: any(
+            c.type == "DistributeSplitEventsConstraint" and not c.required
+            for c in inst.constraints
+        ),
     ),
 ]
 

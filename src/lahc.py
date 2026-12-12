@@ -729,7 +729,14 @@ def run_lahc(  # noqa: C901 — solver loop; complexity is inherent to the algor
         solver_state = solver_state_now()
         if hasattr(selector, "set_features"):
             selector.set_features(_trace_features)
-        heuristic = selector.select(selectable, rng, state=solver_state)
+        _is_feasible = current_cost // INFEASIBILITY_WEIGHT == 0
+        _phase_pool = [
+            h for h in selectable
+            if h.phase == "both"
+            or (h.phase == "soft" and _is_feasible)
+            or (h.phase == "hard" and not _is_feasible)
+        ] or selectable
+        heuristic = selector.select(_phase_pool, rng, state=solver_state)
         move_failed = False
         move_start = time.perf_counter()
         probes_before = total_probes_done()

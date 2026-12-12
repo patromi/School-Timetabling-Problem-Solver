@@ -115,7 +115,7 @@ echo ""
 
 # Podsumowanie wyników
 echo "── Wyniki ──"
-python3 - "$OUT" "$ITERS" << 'PYEOF'
+uv run python3 - "$OUT" "$ITERS" << 'PYEOF'
 import sys, csv
 import numpy as np
 from pathlib import Path
