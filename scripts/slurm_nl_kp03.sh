@@ -18,7 +18,7 @@
 #       --export=ALL scripts/slurm_nl_kp03.sh
 
 #SBATCH -J nl_kp03
-#SBATCH -p pmem
+#SBATCH -p obl
 #SBATCH --exclusive
 #SBATCH --mem 0
 #SBATCH -t 48:00:00
@@ -31,8 +31,8 @@ PROJ="${PROJ:-$SLURM_SUBMIT_DIR}"
 INSTANCE="NL-KP-03"
 SEEDS="${EXP_SEEDS:-$(seq -s' ' 0 19)}"
 ITERS="${EXP_ITERS:-300000}"
-# 2 warianty × 20 seedów; pmem ≈ 128 wątków → 10 workerów bezpiecznie
-WORKERS="${EXP_WORKERS:-10}"
+# 2 warianty × 20 seedów = 40 procesów na 256 wątkach
+WORKERS="${EXP_WORKERS:-20}"
 
 OUT="$PROJ/data/results/nl_kp03"
 LOGS="$PROJ/data/logs_nl_kp03"
