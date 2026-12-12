@@ -121,7 +121,7 @@ echo ""
 
 # Podsumowanie + porównanie z baseline
 echo "── Wyniki vs baseline (300k) ──"
-python3 - "$OUT" << 'PYEOF'
+uv run python3 - "$OUT" << 'PYEOF'
 import sys, csv, numpy as np
 from pathlib import Path
 
