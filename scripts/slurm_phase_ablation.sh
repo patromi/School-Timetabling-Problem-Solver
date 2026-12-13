@@ -27,7 +27,7 @@
 #SBATCH -p obl
 #SBATCH --nodes=1
 #SBATCH --ntasks=60
-#SBATCH -t 5:00:00
+#SBATCH -t 6:00:00
 #SBATCH -o slurm_phase_ablation_%j.out
 #SBATCH -e slurm_phase_ablation_%j.err
 
