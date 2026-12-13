@@ -26,8 +26,8 @@
 #SBATCH -J phase_ablation
 #SBATCH -p obl
 #SBATCH --nodes=1
-#SBATCH --ntasks=60
-#SBATCH -t 6:00:00
+#SBATCH --ntasks=30
+#SBATCH -t 7:00:00
 #SBATCH -o slurm_phase_ablation_%j.out
 #SBATCH -e slurm_phase_ablation_%j.err
 
@@ -37,7 +37,7 @@ PROJ="${PROJ:-$SLURM_SUBMIT_DIR}"
 INSTANCE="BR-SM-00"
 SEEDS="${EXP_SEEDS:-$(seq -s' ' 0 29)}"
 ITERS="${EXP_ITERS:-5000000}"
-WORKERS="${EXP_WORKERS:-30}"
+WORKERS="${EXP_WORKERS:-15}"
 
 BEST_XML="$PROJ/data/results/br_sm_long/xml_long_1M/BR-SM-00_ucb-discounted_sa-lex_seed27_obj115.xml"
 OUT="$PROJ/data/results/phase_ablation"
@@ -93,7 +93,7 @@ run_bg() {
         > "$OUT/${name}.log" 2>&1 &
 }
 
-echo "Uruchamiam 2 warianty równolegle (60 przebiegów na 256 wątkach)..."
+echo "Uruchamiam 2 warianty równolegle (30 przebiegów, 15 workerów per wariant)..."
 echo ""
 
 # phase_warm: filtrowanie faz aktywne (domyślne)
