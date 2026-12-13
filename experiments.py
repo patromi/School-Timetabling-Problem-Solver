@@ -115,6 +115,8 @@ class RunResult:
     llm_call_failures: int = 0
     llm_runtime_errors: int = 0
     llm_dropped: int = 0
+    # phase-aware pool: heuristics filtered by phase tag each iteration
+    phase_aware: bool = True
     # LLM move operators (--llm-operator): calls, improving calls, failures
     llm_op_calls: int = 0
     llm_op_improved: int = 0
@@ -315,6 +317,7 @@ def _run_one(
     salex_p0_soft: float | None = None,
     save_xml_dir: "str | None" = None,
     initial_xml: "str | None" = None,
+    phase_aware: bool = True,
 ) -> RunResult:
     """Run one solver configuration. Imports inside so ProcessPoolExecutor
     can spawn cleanly without pickling the module-level state.
@@ -462,6 +465,7 @@ def _run_one(
                 progress_every=LOG_WINDOW_SIZE,
                 min_relative_improvement=MIN_RELATIVE_IMPROVEMENT,
                 seed=seed,
+                phase_aware=phase_aware,
             )
             _positive = _trace.positive_examples()
             _rules = induce_policy(_positive, [h.id for h in base_pool], rng)
@@ -497,6 +501,7 @@ def _run_one(
                 min_relative_improvement=MIN_RELATIVE_IMPROVEMENT,
                 seed=seed,
                 stats=run_stats,
+                phase_aware=phase_aware,
             )
         else:
             best, _ = run_lahc(
@@ -528,6 +533,7 @@ def _run_one(
                 llm_operators=llm_operators,
                 seed=seed,
                 stats=run_stats,
+                phase_aware=phase_aware,
             )
     finally:
         if logger is not None:
@@ -616,6 +622,7 @@ def _run_one(
         elapsed_s=round(elapsed, 1),
         iterations_done=iters_done[0],
         acceptance_detail=acceptance.name,
+        phase_aware=phase_aware,
         llm_variant=llm_variant,
         llm_trigger=llm_trigger,
         llm_calls=llm_calls,
@@ -869,6 +876,15 @@ def main() -> None:
         help="Never perturb on stagnation (the default now; kept for old scripts)",
     )
     parser.add_argument(
+        "--no-phase",
+        action="store_true",
+        help=(
+            "Disable phase-aware heuristic pool filtering: all heuristics are "
+            "offered in every phase regardless of their phase= tag. "
+            "Ablation baseline for the phase-aware pool experiment."
+        ),
+    )
+    parser.add_argument(
         "--idle-limit",
         type=int,
         default=STAGNATION_LIMIT,
@@ -1078,6 +1094,7 @@ def main() -> None:
                 args.salex_p0_soft,
                 args.save_xml,
                 args.initial_xml,
+                not args.no_phase,
             ): (inst, sel, acc, seed, llm, llm_op)
             for inst, sel, acc, seed, llm, llm_op in jobs
         }

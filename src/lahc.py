@@ -337,6 +337,7 @@ def run_lahc(  # noqa: C901 — solver loop; complexity is inherent to the algor
     llm_operators: list[Heuristic] | None = None,
     seed: int | None = None,
     trace_collector: TraceCollector | None = None,
+    phase_aware: bool = True,
 ) -> tuple[Solution, int]:
     """Local search loop with a pluggable acceptance criterion.
 
@@ -730,12 +731,15 @@ def run_lahc(  # noqa: C901 — solver loop; complexity is inherent to the algor
         if hasattr(selector, "set_features"):
             selector.set_features(_trace_features)
         _is_feasible = current_cost // INFEASIBILITY_WEIGHT == 0
-        _phase_pool = [
-            h for h in selectable
-            if h.phase == "both"
-            or (h.phase == "soft" and _is_feasible)
-            or (h.phase == "hard" and not _is_feasible)
-        ] or selectable
+        if phase_aware:
+            _phase_pool = [
+                h for h in selectable
+                if h.phase == "both"
+                or (h.phase == "soft" and _is_feasible)
+                or (h.phase == "hard" and not _is_feasible)
+            ] or selectable
+        else:
+            _phase_pool = selectable
         heuristic = selector.select(_phase_pool, rng, state=solver_state)
         move_failed = False
         move_start = time.perf_counter()
