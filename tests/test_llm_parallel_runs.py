@@ -115,7 +115,7 @@ def test_candidates_are_separate_backend_calls(tmp_path: Path) -> None:
     contents = iter(["code 0", "code 1", "code 2"])
     with (
         patch.object(llm_client, "_CACHE_FILE", tmp_path / "cache.jsonl"),
-        patch.object(llm_client, "_CACHE", None),
+        patch.object(llm_client, "_CACHES", {}),
         patch.object(llm_client, "LLM_BACKEND", "ollama"),
         patch.object(
             llm_client, "_call_ollama", side_effect=lambda *a: (next(contents), 1, 1)
@@ -202,8 +202,15 @@ def test_llm_time_does_not_count_against_time_limit(
     llm_seconds = 0.6
     search_seconds = 0.5
 
+    slept: list[float] = []
+
     def slow_generator(*_args: object, **kwargs: object) -> tuple[list[Any], int, int]:
-        time.sleep(llm_seconds)
+        # only the first call is slow: on this tiny instance stagnation comes
+        # back every step, and since LLM time is left out of the search budget,
+        # a slow call on every trigger would make the run never end
+        if not slept:
+            time.sleep(llm_seconds)
+            slept.append(llm_seconds)
         return (
             [],
             cast(int, kwargs["current_step"]),
@@ -228,7 +235,7 @@ def test_llm_time_does_not_count_against_time_limit(
     wall = time.monotonic() - started
 
     assert generator.call_count >= 1
-    assert stats.llm_s >= llm_seconds * generator.call_count * 0.9
+    assert stats.llm_s >= llm_seconds * 0.9
     # the search itself still got (about) its whole budget
     assert stats.elapsed_s == pytest.approx(search_seconds, abs=0.2)
     assert wall >= search_seconds + llm_seconds * 0.9

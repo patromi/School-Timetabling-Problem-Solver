@@ -2,15 +2,24 @@ import random
 from pathlib import Path
 
 import pytest
+from src.acceptance import LexicographicSAAcceptance
 from src.construct import build_greedy, build_initial
 from src.cost import evaluate_cost
 from src.evaluator_ref import evaluate_constraint_costs
-from src.heuristics import MANUAL_HEURISTICS
-from src.incremental import StructuralChangeError
+from src.heuristics import MANUAL_HEURISTICS, _best_common_start
+from src.incremental import IncrementalEvaluator, StructuralChangeError
 from src.lahc import INCREMENTAL, NUMBA, run_lahc
 from src.model import Instance, Solution, SolutionEvent
+from src.moves import (
+    _DEFECT_KEMPE_PROBABILITY,
+    _build_kempe_board,
+    _pick_defect_kempe_chain,
+    _pick_general_kempe_chain,
+    kempe_chain_move,
+)
 from src.numba_eval import NumbaIncrementalEvaluator
 from src.parser import parse_archive
+from src.selectors import DiscountedUCBSelector
 
 FIXTURES = Path(__file__).parent / "fixtures"
 
@@ -119,3 +128,43 @@ def test_numba_lahc_matches_incremental_trajectory_exactly(fixture: str) -> None
     assert cost_nb == cost_inc
     assert best_nb.events == best_inc.events
     assert evaluate_cost(instance, best_nb).as_scalar() == cost_nb
+
+
+def test_numba_kempe_chain_matches_python_reference() -> None:
+    instance = _instance("BrazilInstance1.xml")
+    solution = build_greedy(instance, random.Random(0))
+
+    for seed in range(20):
+        fast = kempe_chain_move(instance, solution, random.Random(seed))
+        py_rng = random.Random(seed)
+        board = _build_kempe_board(instance, solution)
+        ref = (
+            _pick_defect_kempe_chain(board, py_rng)
+            if board.violating_seeds and py_rng.random() < _DEFECT_KEMPE_PROBABILITY
+            else None
+        )
+        if ref is None:
+            ref = _pick_general_kempe_chain(board, py_rng)
+        assert fast.events == ref.events
+
+
+def test_numba_best_common_start_matches_incremental() -> None:
+    instance = _instance("BrazilInstance1.xml")
+    solution = build_greedy(instance, random.Random(0))
+    ev_inc = IncrementalEvaluator(instance, solution)
+    ev_nb = NumbaIncrementalEvaluator(instance, solution)
+
+    dur1 = [i for i, se in enumerate(solution.events) if se.duration == 1]
+    assert len(dur1) >= 2
+    pair = dur1[:2]
+    current = solution.events[pair[0]].time_ref
+    assert current is not None
+
+    for seed in range(10):
+        sol_inc = _best_common_start(
+            instance, solution, pair, current, ev_inc, random.Random(seed), max_probe=20
+        )
+        sol_nb = _best_common_start(
+            instance, solution, pair, current, ev_nb, random.Random(seed), max_probe=20
+        )
+        assert sol_nb.events == sol_inc.events

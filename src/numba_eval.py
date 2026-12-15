@@ -35,7 +35,7 @@ from src.evaluator_ref import (
     resolve_occurrence,
     resolve_occurrences,
 )
-from src.incremental import StructuralChangeError
+from src.incremental import StructuralChangeError, record_probes
 from src.model import Event, Instance, Solution
 
 _UNBOUNDED = 10**9
@@ -1782,6 +1782,128 @@ def _rollback_time_changes_njit(
 
 
 @numba.njit(cache=True)
+def _batch_probe_common_start_njit(  # noqa: C901
+    chg_k: NDArray[np.int32],
+    chg_new_t: NDArray[np.int32],
+    chg_old_t: NDArray[np.int32],
+    n_chg: int,
+    cand_times: NDArray[np.int32],
+    n_cands: int,
+    base_inf: int,
+    base_obj: int,
+    n_times: int,
+    pt_i32: NDArray[np.int32],
+    pt_weight_mult: NDArray[np.int64],
+    occ_i32: NDArray[np.int32],
+    occ_res_offsets: NDArray[np.int32],
+    occ_res_i32: NDArray[np.int32],
+    occ_res_workloads: NDArray[np.float64],
+    ev_duration: NDArray[np.int32],
+    ev_occs_offsets: NDArray[np.int32],
+    ev_occs_flat: NDArray[np.int32],
+    ev_points_offsets: NDArray[np.int32],
+    ev_points_flat: NDArray[np.int32],
+    res_points_offsets: NDArray[np.int32],
+    res_points_flat: NDArray[np.int32],
+    busy: NDArray[np.int32],
+    point_cost: NDArray[np.int64],
+    wl_res_to_slot: NDArray[np.int32],
+    wl_res_occ_counts: NDArray[np.int32],
+    wl_res_occs: NDArray[np.int32],
+    static_csr_flat: NDArray[np.int32],
+    tg_times_offsets: NDArray[np.int32],
+    eg_members_offsets: NDArray[np.int32],
+    time_masks: NDArray[np.uint8],
+    c_i32: NDArray[np.int32],
+    c_spread_i32: NDArray[np.int32],
+    c_res_masks: NDArray[np.uint8],
+    pair_i32: NDArray[np.int32],
+    dirty_stamp: NDArray[np.int32],
+    dirty_list: NDArray[np.int32],
+    tx_pt_idx: NDArray[np.int32],
+    tx_pt_old_cost: NDArray[np.int64],
+    res_seen_stamp: NDArray[np.int32],
+    scratch_time: NDArray[np.int32],
+) -> int:
+    for j in range(n_chg):
+        chg_old_t[j] = occ_i32[_OCC_TIME, chg_k[j]]
+
+    best_ci = 0
+    best_inf = 0
+    best_obj = 0
+    best_set = False
+
+    for ci in range(n_cands):
+        cand_t = cand_times[ci]
+        for j in range(n_chg):
+            chg_new_t[j] = cand_t
+        new_inf, new_obj, n_tx_pts = _apply_time_changes_and_rescore_njit(
+            chg_k,
+            chg_new_t,
+            n_chg,
+            base_inf,
+            base_obj,
+            n_times,
+            pt_i32,
+            pt_weight_mult,
+            occ_i32,
+            occ_res_offsets,
+            occ_res_i32,
+            occ_res_workloads,
+            ev_duration,
+            ev_occs_offsets,
+            ev_occs_flat,
+            ev_points_offsets,
+            ev_points_flat,
+            res_points_offsets,
+            res_points_flat,
+            busy,
+            point_cost,
+            wl_res_to_slot,
+            wl_res_occ_counts,
+            wl_res_occs,
+            static_csr_flat,
+            tg_times_offsets,
+            eg_members_offsets,
+            time_masks,
+            c_i32,
+            c_spread_i32,
+            c_res_masks,
+            pair_i32,
+            dirty_stamp,
+            dirty_list,
+            tx_pt_idx,
+            tx_pt_old_cost,
+            res_seen_stamp,
+            scratch_time,
+        )
+        _rollback_time_changes_njit(
+            chg_k,
+            chg_old_t,
+            n_chg,
+            n_times,
+            occ_i32,
+            occ_res_offsets,
+            occ_res_i32,
+            busy,
+            point_cost,
+            tx_pt_idx,
+            tx_pt_old_cost,
+            n_tx_pts,
+        )
+        if (
+            not best_set
+            or new_inf < best_inf
+            or (new_inf == best_inf and new_obj < best_obj)
+        ):
+            best_set = True
+            best_ci = ci
+            best_inf = new_inf
+            best_obj = new_obj
+    return best_ci
+
+
+@numba.njit(cache=True)
 def _clashing_solution_indices_njit(  # noqa: C901
     occ_of_se: NDArray[np.int32],
     se_movable: NDArray[np.uint8],
@@ -2651,6 +2773,7 @@ class NumbaIncrementalEvaluator:
         transaction.open = False
 
     def probe(self, candidate: Solution) -> Cost:
+        record_probes(1)
         try:
             tx = self.evaluate(candidate)
         except StructuralChangeError:
@@ -2681,6 +2804,7 @@ class NumbaIncrementalEvaluator:
         outer_d_st: int,
         n_outer_pts: int,
     ) -> tuple[int, int, int, int, int]:
+        record_probes(n_cands)
         c = self._compiled
         return _batch_probe_times_njit(
             k,
@@ -2798,6 +2922,77 @@ class NumbaIncrementalEvaluator:
             0,
         )
         return c.index.time_ids[int(valid_arr[best_ci])]
+
+    def probe_best_common_start(
+        self,
+        indices: Sequence[int],
+        candidate_time_ids: Sequence[str],
+    ) -> str:
+        """Return the time_ref from `candidate_time_ids` minimizing total_cost
+        when every piece in `indices` moves to that common start."""
+        c = self._compiled
+        n_chg = len(indices)
+        n_cands = len(candidate_time_ids)
+        record_probes(n_cands)
+
+        occ_map = self._occ_of_solution_event
+        chg_k = self._chg_k
+        for j, se_i in enumerate(indices):
+            chg_k[j] = occ_map[se_i]
+
+        t_map = c.time_id_to_idx
+        cand_buf = (
+            self._probe_cand_buf
+            if n_cands <= self._probe_cand_buf.shape[0]
+            else np.empty(n_cands, dtype=np.int32)
+        )
+        for ci, t_id in enumerate(candidate_time_ids):
+            cand_buf[ci] = t_map[t_id]
+
+        best_ci = _batch_probe_common_start_njit(
+            chg_k,
+            self._chg_new_t,
+            self._chg_old_t,
+            n_chg,
+            cand_buf,
+            n_cands,
+            self._infeasibility,
+            self._objective,
+            c.n_times,
+            c.pt_i32,
+            c.pt_weight_mult,
+            self._occ_i32,
+            self._occ_res_offsets,
+            self._occ_res_i32,
+            self._occ_res_workloads,
+            c.ev_duration,
+            self._ev_occs_offsets,
+            self._ev_occs_flat,
+            c.ev_points_offsets,
+            c.ev_points_flat,
+            c.res_points_offsets,
+            c.res_points_flat,
+            self._busy,
+            self._point_cost,
+            c.wl_res_to_slot,
+            self._wl_res_occ_counts,
+            self._wl_res_occs,
+            c.static_csr_flat,
+            c.tg_times_offsets,
+            c.eg_members_offsets,
+            c.time_masks,
+            c.c_i32,
+            c.c_spread_i32,
+            c.c_res_masks,
+            c.pair_i32,
+            self._dirty_stamp,
+            self._dirty_list,
+            self._tx_pt_idx,
+            self._tx_pt_old_cost,
+            self._res_seen_stamp,
+            self._scratch_time,
+        )
+        return candidate_time_ids[best_ci]
 
     def ruin_and_recreate_solution(
         self,
@@ -2992,6 +3187,9 @@ class NumbaIncrementalEvaluator:
             self._clash_time_buf,
         )
         best_buf = self._clash_time_buf
+        if n_best == 1:
+            record_probes(1)
+            return c.index.time_ids[int(best_buf[0])]
         if max_probe is not None and n_best > max_probe:
             sample_pos = rng.sample(range(n_best), max_probe)
             cand_buf = self._probe_cand_buf
@@ -3151,6 +3349,378 @@ class NumbaIncrementalEvaluator:
         )
         result: list[int] = self._clash_se_buf[:n_out].tolist()
         return result
+
+
+@numba.njit(cache=True)
+def _kempe_build_board_njit(  # noqa: C901
+    n_se: int,
+    n_times: int,
+    n_words: int,
+    max_dur: int,
+    se_ev_idx: NDArray[np.int32],
+    se_start_pos: NDArray[np.int32],
+    se_dur: NDArray[np.int32],
+    se_has_extra_res: NDArray[np.uint8],
+    ev_fixed_res_masks: NDArray[np.uint64],
+    se_res_masks: NDArray[np.uint64],
+    fixed_res_masks: NDArray[np.uint64],
+    watched_res_mask: NDArray[np.uint64],
+    pref_row_of_ev_dur: NDArray[np.int32],
+    pref_row_of_se: NDArray[np.int32],
+    pref_table: NDArray[np.uint8],
+    out_movable: NDArray[np.int32],
+    slot_counts: NDArray[np.int32],
+    slot_offsets: NDArray[np.int32],
+    slot_cursor: NDArray[np.int32],
+    out_slot_flat: NDArray[np.int32],
+    out_violating: NDArray[np.int32],
+    out_has_res: NDArray[np.uint8],
+) -> tuple[int, int]:
+    slot_counts[:] = 0
+    n_movable = 0
+    for i in range(n_se):
+        s = se_start_pos[i]
+        d = se_dur[i]
+        if s < 0 or d <= 0:
+            out_has_res[i] = 0
+            pref_row_of_se[i] = -1
+            continue
+        ev_i = se_ev_idx[i]
+        pref_row_of_se[i] = pref_row_of_ev_dur[ev_i, d] if d <= max_dur else -1
+        out_movable[n_movable] = i
+        n_movable += 1
+        has_r = 0
+        if se_has_extra_res[i] != 0:
+            for w in range(n_words):
+                m = se_res_masks[i, w] | ev_fixed_res_masks[ev_i, w]
+                se_res_masks[i, w] = m
+                if m != 0:
+                    has_r = 1
+        else:
+            for w in range(n_words):
+                m = ev_fixed_res_masks[ev_i, w]
+                se_res_masks[i, w] = m
+                if m != 0:
+                    has_r = 1
+        out_has_res[i] = has_r
+        end = s + d
+        if end > n_times:
+            end = n_times
+        for p in range(s, end):
+            slot_counts[p] += 1
+
+    slot_offsets[0] = 0
+    for p in range(n_times):
+        slot_offsets[p + 1] = slot_offsets[p] + slot_counts[p]
+        slot_cursor[p] = slot_offsets[p]
+
+    for m_idx in range(n_movable):
+        i = out_movable[m_idx]
+        s = se_start_pos[i]
+        end = s + se_dur[i]
+        if end > n_times:
+            end = n_times
+        for p in range(s, end):
+            pos = slot_cursor[p]
+            out_slot_flat[pos] = i
+            slot_cursor[p] = pos + 1
+
+    n_violating = 0
+    for m_idx in range(n_movable):
+        i = out_movable[m_idx]
+        s = se_start_pos[i]
+        end = s + se_dur[i]
+        if end > n_times:
+            end = n_times
+        violated = False
+        pr = pref_row_of_se[i]
+        if pr >= 0 and pref_table[pr, s] == 0:
+            violated = True
+
+        if not violated and out_has_res[i] != 0:
+            for p in range(s, end):
+                for w in range(n_words):
+                    if (se_res_masks[i, w] & fixed_res_masks[p, w]) != 0:
+                        violated = True
+                        break
+                if violated:
+                    break
+
+        if not violated and out_has_res[i] != 0:
+            has_watched = False
+            for w in range(n_words):
+                if (se_res_masks[i, w] & watched_res_mask[w]) != 0:
+                    has_watched = True
+                    break
+            if has_watched:
+                for p in range(s, end):
+                    lo = slot_offsets[p]
+                    hi = slot_offsets[p + 1]
+                    for idx_s in range(lo, hi):
+                        j = out_slot_flat[idx_s]
+                        if j == i:
+                            continue
+                        for w in range(n_words):
+                            if (
+                                se_res_masks[i, w]
+                                & watched_res_mask[w]
+                                & se_res_masks[j, w]
+                            ) != 0:
+                                violated = True
+                                break
+                        if violated:
+                            break
+                    if violated:
+                        break
+
+        if violated:
+            out_violating[n_violating] = i
+            n_violating += 1
+
+    return n_movable, n_violating
+
+
+@numba.njit(cache=True)
+def _kempe_seed_partners_njit(
+    seed_i: int,
+    n_times: int,
+    n_words: int,
+    se_start_pos: NDArray[np.int32],
+    se_dur: NDArray[np.int32],
+    se_res_masks: NDArray[np.uint64],
+    watched_res_mask: NDArray[np.uint64],
+    slot_offsets: NDArray[np.int32],
+    slot_flat: NDArray[np.int32],
+    seen_stamp: NDArray[np.int32],
+    stamp_val: int,
+    out_partners: NDArray[np.int32],
+) -> int:
+    has_watched = False
+    for w in range(n_words):
+        if (se_res_masks[seed_i, w] & watched_res_mask[w]) != 0:
+            has_watched = True
+            break
+    if not has_watched:
+        return 0
+    s = se_start_pos[seed_i]
+    end = s + se_dur[seed_i]
+    if end > n_times:
+        end = n_times
+    n_out = 0
+    for p in range(s, end):
+        for idx_s in range(slot_offsets[p], slot_offsets[p + 1]):
+            j = slot_flat[idx_s]
+            if j == seed_i or seen_stamp[j] == stamp_val:
+                continue
+            for w in range(n_words):
+                if (
+                    se_res_masks[seed_i, w]
+                    & watched_res_mask[w]
+                    & se_res_masks[j, w]
+                ) != 0:
+                    seen_stamp[j] = stamp_val
+                    out_partners[n_out] = j
+                    n_out += 1
+                    break
+    return n_out
+
+
+@numba.njit(cache=True)
+def _kempe_can_place_njit(
+    idx: int,
+    new_pos: int,
+    n_times: int,
+    max_dur: int,
+    se_dur: NDArray[np.int32],
+    valid_start_mask: NDArray[np.uint8],
+    pref_row_of_se: NDArray[np.int32],
+    pref_table: NDArray[np.uint8],
+    respect_preferred: bool,
+) -> bool:
+    if new_pos < 0 or new_pos >= n_times:
+        return False
+    d = se_dur[idx]
+    if d <= 0 or d > max_dur or valid_start_mask[d, new_pos] == 0:
+        return False
+    if respect_preferred:
+        pr = pref_row_of_se[idx]
+        if pr >= 0 and pref_table[pr, new_pos] == 0:
+            return False
+    return True
+
+
+@numba.njit(cache=True)
+def _kempe_trace_chain_njit(  # noqa: C901
+    seed_i: int,
+    pos1: int,
+    pos2: int,
+    width: int,
+    respect_preferred: bool,
+    n_times: int,
+    n_words: int,
+    max_dur: int,
+    se_ev_idx: NDArray[np.int32],
+    se_start_pos: NDArray[np.int32],
+    se_dur: NDArray[np.int32],
+    se_has_res: NDArray[np.uint8],
+    se_res_masks: NDArray[np.uint64],
+    fixed_res_masks: NDArray[np.uint64],
+    slot_offsets: NDArray[np.int32],
+    slot_flat: NDArray[np.int32],
+    valid_start_mask: NDArray[np.uint8],
+    pref_row_of_se: NDArray[np.int32],
+    pref_table: NDArray[np.uint8],
+    linked_offsets: NDArray[np.int32],
+    linked_flat: NDArray[np.int32],
+    side_stamp: NDArray[np.int32],
+    stamp_val: int,
+    q_idx: NDArray[np.int32],
+    q_side: NDArray[np.int8],
+    out_side1: NDArray[np.int32],
+    out_side2: NDArray[np.int32],
+) -> tuple[bool, int, int, bool]:
+    if pos1 + width > n_times or pos2 + width > n_times:
+        return False, 0, 0, False
+    if not (pos1 + width <= pos2 or pos2 + width <= pos1):
+        return False, 0, 0, False
+    seed_new = pos2 + (se_start_pos[seed_i] - pos1)
+    if not _kempe_can_place_njit(
+        seed_i,
+        seed_new,
+        n_times,
+        max_dur,
+        se_dur,
+        valid_start_mask,
+        pref_row_of_se,
+        pref_table,
+        respect_preferred,
+    ):
+        return False, 0, 0, False
+
+    side_stamp[seed_i] = stamp_val
+    out_side1[0] = seed_i
+    n1 = 1
+    n2 = 0
+    q_idx[0] = seed_i
+    q_side[0] = 1
+    q_head = 0
+    q_tail = 1
+    blocked = False
+
+    while q_head < q_tail:
+        u = q_idx[q_head]
+        side = q_side[q_head]
+        q_head += 1
+
+        # Expand linked events on the same side
+        u_ev = se_ev_idx[u]
+        l_lo = linked_offsets[u_ev]
+        l_hi = linked_offsets[u_ev + 1]
+        if l_lo < l_hi:
+            origin = pos1 if side == 1 else pos2
+            dest = pos2 if side == 1 else pos1
+            same_tag = stamp_val if side == 1 else -stamp_val
+            u_start = se_start_pos[u]
+            u_dur = se_dur[u]
+            for idx_s in range(slot_offsets[u_start], slot_offsets[u_start + 1]):
+                partner = slot_flat[idx_s]
+                if side_stamp[partner] == same_tag:
+                    continue
+                if se_start_pos[partner] != u_start or se_dur[partner] != u_dur:
+                    continue
+                p_ev = se_ev_idx[partner]
+                is_linked = False
+                for lk in range(l_lo, l_hi):
+                    if linked_flat[lk] == p_ev:
+                        is_linked = True
+                        break
+                if not is_linked:
+                    continue
+                new_pos = dest + (u_start - origin)
+                if _kempe_can_place_njit(
+                    partner,
+                    new_pos,
+                    n_times,
+                    max_dur,
+                    se_dur,
+                    valid_start_mask,
+                    pref_row_of_se,
+                    pref_table,
+                    respect_preferred,
+                ):
+                    side_stamp[partner] = same_tag
+                    if side == 1:
+                        out_side1[n1] = partner
+                        n1 += 1
+                    else:
+                        out_side2[n2] = partner
+                        n2 += 1
+                    q_idx[q_tail] = partner
+                    q_side[q_tail] = side
+                    q_tail += 1
+                else:
+                    blocked = True
+
+        # Expand opposite side conflicts
+        if se_has_res[u] != 0:
+            origin_pos = pos1 if side == 1 else pos2
+            target_pos = pos2 if side == 1 else pos1
+            next_side = np.int8(2 if side == 1 else 1)
+            opp_tag = -stamp_val if side == 1 else stamp_val
+            rel = se_start_pos[u] - origin_pos
+            t_start = target_pos + rel
+            t_end = t_start + se_dur[u]
+            if t_end > n_times:
+                t_end = n_times
+            if t_start < 0:
+                t_start = 0
+            for p in range(t_start, t_end):
+                for w in range(n_words):
+                    if (se_res_masks[u, w] & fixed_res_masks[p, w]) != 0:
+                        blocked = True
+                        break
+                for idx_s in range(slot_offsets[p], slot_offsets[p + 1]):
+                    v = slot_flat[idx_s]
+                    if side_stamp[v] == opp_tag or se_has_res[v] == 0:
+                        continue
+                    shares = False
+                    for w in range(n_words):
+                        if (se_res_masks[u, w] & se_res_masks[v, w]) != 0:
+                            shares = True
+                            break
+                    if not shares:
+                        continue
+                    v_start = se_start_pos[v]
+                    v_end = v_start + se_dur[v]
+                    if v_start >= target_pos and v_end <= target_pos + width:
+                        v_new = origin_pos + (v_start - target_pos)
+                        if _kempe_can_place_njit(
+                            v,
+                            v_new,
+                            n_times,
+                            max_dur,
+                            se_dur,
+                            valid_start_mask,
+                            pref_row_of_se,
+                            pref_table,
+                            respect_preferred,
+                        ):
+                            side_stamp[v] = opp_tag
+                            if next_side == 2:
+                                out_side2[n2] = v
+                                n2 += 1
+                            else:
+                                out_side1[n1] = v
+                                n1 += 1
+                            q_idx[q_tail] = v
+                            q_side[q_tail] = next_side
+                            q_tail += 1
+                        else:
+                            blocked = True
+                    else:
+                        blocked = True
+
+    return True, n1, n2, blocked
 
 
 def warmup_numba() -> None:
