@@ -19,6 +19,7 @@ from src.incremental import (
     Transaction,
     total_probes_done,
 )
+from src.llm.fragment import MEMORY_MIN_CALLS, ChooserRecord, select_memory
 from src.llm.guard import GuardedApply, LLMHeuristicFailure
 from src.llm.pool import (
     DEFAULT_N_CANDIDATES,
@@ -200,9 +201,10 @@ def _run_llm_trigger(
     llm_stats: GenerationStats,
     seed: int | None,
     trigger_idx: int,
+    memory: list[tuple[str, ChooserRecord]] | None = None,
 ) -> tuple[list[Heuristic], int, int]:
     """Fire the LLM generator; return (new_heuristics, updated_last_step,
-    updated_trigger_idx)."""
+    updated_trigger_idx). `memory`: see maybe_generate (None = off)."""
     c_costs = (
         evaluator.constraint_costs()
         if evaluator is not None
@@ -227,6 +229,7 @@ def _run_llm_trigger(
         n_candidates=llm_n_candidates,
         seed=seed,
         trigger_idx=trigger_idx,
+        memory=memory,
     )
 
 
@@ -344,6 +347,8 @@ def run_lahc(  # noqa: C901 — solver loop; complexity is inherent to the algor
     llm_on_feasible: bool = False,
     llm_feasible_period: int | None = None,
     llm_prune_calls: int | None = LLM_PRUNE_CALLS,
+    llm_memory: bool = False,
+    llm_memory_min_calls: int = MEMORY_MIN_CALLS,
     seed: int | None = None,
 ) -> tuple[Solution, int]:
     """Local search loop with a pluggable acceptance criterion.
@@ -426,6 +431,12 @@ def run_lahc(  # noqa: C901 — solver loop; complexity is inherent to the algor
     `llm_feasible_period` fires it every that many iterations while the best
     solution is feasible. An LLM heuristic with no improving candidate in
     `llm_prune_calls` calls is removed (None keeps every heuristic).
+
+    With `llm_memory` (fragment variants "frag"/"seed") the loop counts, for
+    every LLM fragment chooser, its calls (failed ones too), improving
+    candidates and summed cost decrease, and from the second LLM call on the
+    prompt shows the best, the worst (each with at least
+    `llm_memory_min_calls` calls) and the latest chooser of this run.
 
     Time spent in the LLM generator (the LLM calls and the validation of
     the code they return) is left out of the search clock: `max_seconds`,
@@ -538,6 +549,26 @@ def run_lahc(  # noqa: C901 — solver loop; complexity is inherent to the algor
     # per LLM heuristic: calls and improving candidates (llm_prune_calls)
     _llm_calls: dict[str, int] = {}
     _llm_improving: dict[str, int] = {}
+    # llm_memory: per LLM heuristic with code (fragment choosers), in the
+    # order they joined: [calls incl. failed, improving, sum of decreases]
+    _mem_stats: dict[str, list[int]] = {}
+    _mem_code: dict[str, str] = {}
+
+    def memory_now() -> list[tuple[str, ChooserRecord]] | None:
+        if not llm_memory:
+            return None
+        records = [
+            ChooserRecord(
+                h_id=h_id,
+                code=_mem_code[h_id],
+                calls=st[0],
+                improved=st[1],
+                gain=st[2],
+                order=order,
+            )
+            for order, (h_id, st) in enumerate(_mem_stats.items())
+        ]
+        return select_memory(records, min_calls=llm_memory_min_calls)
 
     def solver_state_now() -> SolverState:
         hard_bucket = 1 if current_cost // INFEASIBILITY_WEIGHT == 0 else 0
@@ -671,6 +702,7 @@ def run_lahc(  # noqa: C901 — solver loop; complexity is inherent to the algor
                     llm_stats=_llm_stats,
                     seed=seed,
                     trigger_idx=_llm_trigger_idx,
+                    memory=memory_now(),
                 )
             if llm_operators:
                 prev_best = best_cost
@@ -720,6 +752,11 @@ def run_lahc(  # noqa: C901 — solver loop; complexity is inherent to the algor
             if callable(pause):
                 pause(llm_spent)
             pool.extend(new_heuristics)
+            if llm_memory:
+                for h in new_heuristics:
+                    if h.code is not None and h.id not in _mem_stats:
+                        _mem_stats[h.id] = [0, 0, 0]
+                        _mem_code[h.id] = h.code
             # LLM heuristics are non-perturbation; add them to selectable
             if not select_perturbations:
                 selectable.extend(new_heuristics)
@@ -754,6 +791,8 @@ def run_lahc(  # noqa: C901 — solver loop; complexity is inherent to the algor
             stagnant_iterations += 1
             _llm_stagnant += 1
             move_failed = True
+            if heuristic.id in _mem_stats:
+                _mem_stats[heuristic.id][0] += 1
             if isinstance(exc, LLMHeuristicFailure):
                 run_stats.llm_runtime_errors += 1
                 guarded = (
@@ -787,6 +826,12 @@ def run_lahc(  # noqa: C901 — solver loop; complexity is inherent to the algor
 
             accepted = criterion.accepts(current_cost, candidate_cost, rng, step)
             cost_change = candidate_cost - current_cost
+            if heuristic.id in _mem_stats:
+                mem = _mem_stats[heuristic.id]
+                mem[0] += 1
+                if cost_change < 0:
+                    mem[1] += 1
+                    mem[2] -= cost_change
             if llm_prune_calls and heuristic.source != "manual":
                 _llm_calls[heuristic.id] = _llm_calls.get(heuristic.id, 0) + 1
                 if cost_change < 0:

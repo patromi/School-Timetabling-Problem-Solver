@@ -153,6 +153,9 @@ class RunResult:
     # default fragment chooser) or "adaptive" (same, fragment size adapts).
     # Last column, so --resume on an older CSV only adds a trailing value.
     lns: str = "none"
+    # --llm-memory: the fragment chooser prompt shows the earlier choosers
+    # of the run with their results (src.llm.fragment.select_memory)
+    llm_memory: bool = False
 
 
 def _apply_preset(args: argparse.Namespace) -> None:
@@ -340,6 +343,7 @@ def _run_one(
     # None: src.lahc.LLM_PRUNE_CALLS; 0: never remove an LLM heuristic
     llm_prune_calls: int | None = None,
     lns: str = "none",
+    llm_memory: bool = False,
 ) -> RunResult:
     """Run one solver configuration. Imports inside so ProcessPoolExecutor
     can spawn cleanly without pickling the module-level state.
@@ -482,6 +486,7 @@ def _run_one(
                 if llm_prune_calls is None
                 else (llm_prune_calls or None)
             ),
+            llm_memory=llm_memory,
             seed=seed,
             stats=run_stats,
         )
@@ -535,6 +540,7 @@ def _run_one(
                         "llm_unproductive_dropped": run_stats.llm_unproductive_dropped,
                         "gap_to_lb": gap,
                         "lns": lns,
+                        "llm_memory": llm_memory,
                         "tuned": tuned,
                         "infeasibility_before": inf0,
                         "objective_before": obj0,
@@ -580,6 +586,7 @@ def _run_one(
         gap_to_lb=gap,
         at_optimum=gap == 0,
         lns=lns,
+        llm_memory=llm_memory,
     )
 
 
@@ -630,12 +637,12 @@ def _append_csv(result: RunResult, path: Path) -> None:
         writer.writerow(result.__dict__)
 
 
-_JobKey = tuple[str, str, str, int, str, str, str]
+_JobKey = tuple[str, str, str, int, str, str, str, bool]
 
 
 def _done_runs(path: Path) -> set[_JobKey]:
-    """Keys (instance, selector, acceptance, seed, llm_variant, llm_op, lns) of
-    the runs already in a results CSV, for --resume."""
+    """Keys (instance, selector, acceptance, seed, llm_variant, llm_op, lns,
+    llm_memory) of the runs already in a results CSV, for --resume."""
     if not path.exists():
         return set()
     with path.open(newline="", encoding="utf-8") as f:
@@ -648,6 +655,7 @@ def _done_runs(path: Path) -> set[_JobKey]:
                 row.get("llm_variant") or "none",
                 row.get("llm_op") or "none",
                 row.get("lns") or "none",
+                row.get("llm_memory") == "True",
             )
             for row in csv.DictReader(f)
         }
@@ -882,6 +890,15 @@ def main() -> None:
         help="w fazie wykonalnej wywołuj LLM co N iteracji (domyślnie wyłączone)",
     )
     parser.add_argument(
+        "--llm-memory",
+        action="store_true",
+        help=(
+            "warianty frag/seed: od drugiego wywołania LLM prompt pokazuje "
+            "najlepszy, najgorszy i ostatni wybór fragmentu z tego przebiegu "
+            "z ich skutecznością (docs/plan_lns_2026-12-09.md, punkt b)"
+        ),
+    )
+    parser.add_argument(
         "--llm-prune-calls",
         type=int,
         default=None,
@@ -915,6 +932,14 @@ def main() -> None:
     )
     args = parser.parse_args()
     _apply_preset(args)
+
+    from src.llm.fragment import FRAGMENT_VARIANTS
+
+    if args.llm_memory and not set(args.llm_variants) & set(FRAGMENT_VARIANTS):
+        print(
+            "--llm-memory działa tylko z wariantami frag/seed; "
+            "tutaj nie zmienia niczego"
+        )
 
     tuned_path = _resolve_tuned(args)
     tuned_configs: dict[str, dict[str, Any]] = {}
@@ -961,7 +986,7 @@ def main() -> None:
         log_dir.mkdir(parents=True, exist_ok=True)
 
     jobs = [
-        (inst, sel, acc, seed, llm, args.llm_operator, lns)
+        (inst, sel, acc, seed, llm, args.llm_operator, lns, args.llm_memory)
         for inst in args.instances
         for sel in args.selectors
         for acc in args.acceptance
@@ -997,6 +1022,7 @@ def main() -> None:
             return None
         llm_tag = f"_llm-{llm}" if llm != "none" else ""
         llm_tag += f"_lns-{lns}" if lns != "none" else ""
+        llm_tag += "_mem" if args.llm_memory and llm in FRAGMENT_VARIANTS else ""
         return log_dir / f"{inst}_{sel}{llm_tag}_{acc}_seed{seed:02d}.jsonl"
 
     results: list[RunResult] = []
@@ -1030,8 +1056,9 @@ def main() -> None:
                 args.llm_feasible_period,
                 args.llm_prune_calls,
                 lns,
+                mem and llm in FRAGMENT_VARIANTS,
             ): (inst, sel, acc, seed, llm, llm_op, lns)
-            for inst, sel, acc, seed, llm, llm_op, lns in jobs
+            for inst, sel, acc, seed, llm, llm_op, lns, mem in jobs
         }
         for fut in as_completed(futures):
             inst, sel, acc, seed, llm, llm_op, lns = futures[fut]

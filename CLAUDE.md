@@ -209,6 +209,18 @@ Pracuj etapami. Przed rozpoczęciem etapu przedstaw krótki plan plików i inter
 > `--llm-feasible-period`. Na lokalnych optimach BR-SA-00 (koszt 52–76 po 300 tys. it.) LNS w 5 min
 > zszedł średnio do 44, a przy równym czasie solver + LNS dał średnio 38 wobec 62 samego solvera
 > (5 seedów).
+>
+> **Pamięć wyników wyboru fragmentu (15.12.2026, `--llm-memory`, domyślnie wyłączona; punkt (b)
+> planu LNS).** Dotyczy wariantów `frag`/`seed`. `run_lahc(llm_memory=True)` liczy dla każdego
+> choosera od LLM wywołania (także nieudane), poprawy i sumę spadku kosztu. Od drugiego wywołania
+> LLM prompt pokazuje kod i wyniki najlepszego i najgorszego (≥ 100 wywołań, po średnim spadku na
+> wywołanie) oraz ostatniego choosera z tego przebiegu (`fragment.select_memory`), z prośbą
+> o poprawioną wersję. Kod choosera niesie `Heuristic.code`. Replay z pamięcią ma osobny klucz
+> (`seed+mem`); pierwsze wywołanie ma prompt jak bez pamięci, więc trafia w ten sam cache. Kolumna
+> CSV `llm_memory` jest w kluczu `--resume`. Pełny eksperyment: `scripts/slurm_lns_llm_full.sh`
+> (bez LNS / random / adaptive na 13 instancjach, `seed` / `seed+mem` / `frag` na 4; budżet
+> w iteracjach), analiza `scripts/analyze_lns_llm.py`, schemat `docs/img/lns_llm.png`
+> (`scripts/diagram_lns_llm.py`).
 
 Obecnie zaimplementowany pipeline to construct + Late Acceptance Hill Climbing (LAHC), czyli **etap
 przejściowy sprzed powyższej specyfikacji** — nie ma jeszcze selektora RL (Etap 6) ani generatora LLM

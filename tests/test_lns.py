@@ -245,8 +245,8 @@ def test_experiments_lns_dimension(tmp_path: Path) -> None:
         assert r.lns == lns
         experiments._append_csv(r, out)
     done = experiments._done_runs(out)
-    assert ("BR-SA-00", "ucb", "sa", 0, "none", "none", "random") in done
-    assert ("BR-SA-00", "ucb", "sa", 0, "none", "none", "none") in done
+    assert ("BR-SA-00", "ucb", "sa", 0, "none", "none", "random", False) in done
+    assert ("BR-SA-00", "ucb", "sa", 0, "none", "none", "none", False) in done
     with pytest.raises(ValueError):
         experiments._run_one(
             "BR-SA-00",

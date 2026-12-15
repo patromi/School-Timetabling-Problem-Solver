@@ -302,3 +302,135 @@ def test_seed_variant_validates_and_grows_fragments() -> None:
         variant=fragment.VARIANT_SEED,
     )
     assert not result.passed and result.step_failed == 1
+
+
+# --- pamięć wyników choosera (--llm-memory, plan_lns_2026-12-09.md, punkt b) ---
+
+
+def _rec(h_id: str, calls: int, improved: int, gain: int, order: int) -> "fragment.ChooserRecord":
+    return fragment.ChooserRecord(
+        h_id=h_id, code=f"# kod-{h_id}", calls=calls, improved=improved, gain=gain, order=order
+    )
+
+
+def test_select_memory_best_worst_latest() -> None:
+    records = [
+        _rec("a", 500, 50, 300, 0),  # 0.6 na wywołanie
+        _rec("b", 400, 4, 8, 1),  # 0.02 na wywołanie: najgorszy
+        _rec("c", 300, 60, 600, 2),  # 2.0 na wywołanie: najlepszy
+        _rec("d", 20, 1, 3, 3),  # za mało wywołań na ranking, ale ostatni
+    ]
+    chosen = fragment.select_memory(records, min_calls=100)
+    assert [(label, r.h_id) for label, r in chosen] == [
+        ("best", "c"),
+        ("worst", "b"),
+        ("latest", "d"),
+    ]
+
+
+def test_select_memory_dedupes_and_handles_few_records() -> None:
+    assert fragment.select_memory([], min_calls=100) == []
+    one = [_rec("a", 500, 5, 10, 0)]
+    assert [(lbl, r.h_id) for lbl, r in fragment.select_memory(one, min_calls=100)] == [
+        ("best", "a")
+    ]
+    # nikt nie ma 100 wywołań: zostaje tylko ostatni, o ile był wywołany
+    fresh = [_rec("a", 50, 0, 0, 0), _rec("b", 0, 0, 0, 1)]
+    assert [(lbl, r.h_id) for lbl, r in fragment.select_memory(fresh, min_calls=100)] == [
+        ("latest", "a")
+    ]
+
+
+def test_build_prompt_with_and_without_memory() -> None:
+    from src.llm.prompt import Diagnostic
+
+    instance, solution = _brazil(), _feasible_brazil()
+    diagnostic = Diagnostic(
+        instance=instance,
+        solution=solution,
+        infeasibility=0,
+        objective=evaluate_cost(instance, solution).objective,
+        constraint_costs=(0,) * len(instance.constraints),
+        stagnant_iterations=10,
+        pool=list(MANUAL_HEURISTICS),
+        selector=None,
+    )
+    plain = fragment.build(diagnostic, fragment.VARIANT_SEED)
+    empty = fragment.build(diagnostic, fragment.VARIANT_SEED, memory=[])
+    assert plain == empty
+    assert "Previous choosers" not in plain[-1]["content"]
+    mem = [("best", _rec("c", 300, 60, 600, 2)), ("worst", _rec("b", 400, 4, 8, 1))]
+    with_mem = fragment.build(diagnostic, fragment.VARIANT_SEED, memory=mem)
+    text = with_mem[-1]["content"]
+    assert "Previous choosers" in text
+    assert "# kod-c" in text and "# kod-b" in text
+    assert text.index("# kod-c") < text.index("# kod-b")
+    assert "20.0%" in text and "1.0%" in text
+
+
+def test_memory_reaches_the_second_llm_call_only(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Pętla solvera z --llm-memory: pierwsze wywołanie LLM bez sekcji pamięci,
+    drugie z kodem choosera przyjętego w pierwszym, z jego statystykami."""
+    monkeypatch.setenv("LLM_DATA_DIR", str(tmp_path))
+    instance, solution = _brazil(), _feasible_brazil()
+    sent: list = []
+
+    def fake_call(messages: list, **_kwargs: object) -> LLMResponse:
+        sent.append(messages[-1]["content"])
+        return _response(GOOD + f"\n# wywolanie {len(sent)}\n")
+
+    with patch("src.llm.client.call", side_effect=fake_call):
+        run_lahc(
+            instance,
+            solution,
+            random.Random(0),
+            max_iterations=1500,
+            heuristics=list(MANUAL_HEURISTICS),
+            selector=UCBSelector(),
+            perturbations=False,
+            llm_enabled=True,
+            llm_prompt_variant=fragment.VARIANT_FRAGMENT,
+            llm_n_candidates=1,
+            llm_on_feasible=True,
+            llm_feasible_period=600,
+            llm_memory=True,
+            llm_memory_min_calls=1,
+            seed=0,
+        )
+    assert len(sent) >= 2
+    assert "Previous choosers" not in sent[0]
+    assert "Previous choosers" in sent[1]
+    assert "# wywolanie 1" in sent[1]
+
+
+def test_without_memory_flag_prompt_has_no_memory(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("LLM_DATA_DIR", str(tmp_path))
+    instance, solution = _brazil(), _feasible_brazil()
+    sent: list = []
+
+    def fake_call(messages: list, **_kwargs: object) -> LLMResponse:
+        sent.append(messages[-1]["content"])
+        return _response(GOOD + f"\n# wywolanie {len(sent)}\n")
+
+    with patch("src.llm.client.call", side_effect=fake_call):
+        run_lahc(
+            instance,
+            solution,
+            random.Random(0),
+            max_iterations=1500,
+            heuristics=list(MANUAL_HEURISTICS),
+            selector=UCBSelector(),
+            perturbations=False,
+            llm_enabled=True,
+            llm_prompt_variant=fragment.VARIANT_FRAGMENT,
+            llm_n_candidates=1,
+            llm_on_feasible=True,
+            llm_feasible_period=600,
+            seed=0,
+        )
+    assert len(sent) >= 2
+    assert all("Previous choosers" not in s for s in sent)

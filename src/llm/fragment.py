@@ -31,10 +31,17 @@ max_errors failures like any guarded LLM heuristic.
 
 The LNS operator works only on feasible plans (src.lns.lns_move), so
 src.llm.pool asks for fragment choosers only once the plan is feasible.
+
+Memory of earlier choosers (--llm-memory, docs/plan_lns_2026-12-09.md,
+point b; after Ye et al., ICML 2025): from the second LLM call of a run on,
+the prompt shows the code of up to three choosers of that same run -- the
+best and the worst tried one (by mean cost decrease per call) and the latest
+-- with what they achieved, and asks for an improved version.
 """
 
 import random
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Any
 
 from src.heuristics import Heuristic
@@ -215,6 +222,92 @@ Rules:
 )
 
 
+# a chooser enters the best/worst ranking of the memory only after this many
+# LNS calls; fewer give a success rate that is mostly noise
+MEMORY_MIN_CALLS = 100
+
+
+@dataclass(frozen=True)
+class ChooserRecord:
+    """What one LLM chooser of this run achieved in the solver loop.
+
+    `calls` counts every call of its LNS operator, failed ones included (no
+    better arrangement found is the common outcome); `improved` the calls
+    whose candidate lowered the current cost; `gain` the sum of those cost
+    decreases. `order` is when it joined the pool (0 = first)."""
+
+    h_id: str
+    code: str
+    calls: int
+    improved: int
+    gain: int
+    order: int
+
+    @property
+    def success_rate(self) -> float:
+        return self.improved / self.calls if self.calls else 0.0
+
+    @property
+    def mean_gain(self) -> float:
+        return self.gain / self.calls if self.calls else 0.0
+
+
+def select_memory(
+    records: list[ChooserRecord], min_calls: int = MEMORY_MIN_CALLS
+) -> list[tuple[str, ChooserRecord]]:
+    """Choosers to show the LLM, labelled: the best and the worst of those
+    with at least `min_calls` calls (by mean gain per call, then success
+    rate, then order), and the latest one that has run at all. A chooser
+    appears once, under its first label; the order is deterministic."""
+    tried = [r for r in records if r.calls >= min_calls]
+    picks: list[tuple[str, ChooserRecord]] = []
+    if tried:
+
+        def key(r: ChooserRecord) -> tuple[float, float, int]:
+            return (r.mean_gain, r.success_rate, -r.order)
+
+        picks.append(("best", max(tried, key=key)))
+        picks.append(("worst", min(tried, key=key)))
+    ran = [r for r in records if r.calls > 0]
+    if ran:
+        picks.append(("latest", max(ran, key=lambda r: r.order)))
+    seen: set[str] = set()
+    unique: list[tuple[str, ChooserRecord]] = []
+    for label, record in picks:
+        if record.h_id not in seen:
+            seen.add(record.h_id)
+            unique.append((label, record))
+    return unique
+
+
+def _memory_section(memory: list[tuple[str, ChooserRecord]], entry: str) -> str:
+    """Prompt section with the earlier choosers of this run and their results."""
+    lines = [
+        "## Previous choosers and their results (this run)",
+        f"Earlier `{entry}` functions used in this run, with what the LNS operator "
+        "achieved with them in the solver loop. A call improves when the rebuilt "
+        "plan has a lower cost than the current one.",
+        "",
+    ]
+    for label, r in memory:
+        lines += [
+            f"### {label}: {r.calls} calls, {r.improved} improving "
+            f"({100 * r.success_rate:.1f}%), mean cost decrease per call "
+            f"{r.mean_gain:.3f}",
+            "```python",
+            r.code.strip(),
+            "```",
+            "",
+        ]
+    lines.append(
+        "Infer what makes the better ones better (fragment size, which "
+        "lessons, which days, how much randomness) and write an improved "
+        "version. Do not copy one of them unchanged; do not hard-code "
+        "resource or event ids."
+    )
+    return "\n".join(lines)
+
+
 def _fragment_structure(instance: Instance) -> str:
     """Instance structure as the chooser needs it: days and full resources
     (prompt._structure advises swaps, which the rebuild does by itself)."""
@@ -235,10 +328,13 @@ def _fragment_structure(instance: Instance) -> str:
 
 
 def build(
-    diagnostic: Diagnostic, variant: str = VARIANT_FRAGMENT
+    diagnostic: Diagnostic,
+    variant: str = VARIANT_FRAGMENT,
+    memory: list[tuple[str, ChooserRecord]] | None = None,
 ) -> list[dict[str, str]]:
     """Messages for the "frag" / "seed" variant: state, cost breakdown,
-    instance structure and the costliest soft points (the plan is feasible)."""
+    instance structure and the costliest soft points (the plan is feasible);
+    with a non-empty `memory` (select_memory) also the earlier choosers."""
     seed = variant == VARIANT_SEED
     task = (
         "Write `choose_seeds` so that its seeds point at the lessons whose "
@@ -263,6 +359,10 @@ def build(
         "## Costliest soft-constraint violations (positions within a day count from 1)",
         _point_examples(diagnostic, required=False),
         "",
+    ]
+    if memory:
+        user_parts += [_memory_section(memory, _entry(variant)[0]), ""]
+    user_parts += [
         "## Your task",
         task + " Return ONLY the raw Python function code.",
     ]
@@ -377,6 +477,7 @@ def build_heuristic(
         source=source,
         apply_with_evaluator=heuristic.apply_with_evaluator,
         guard=guarded,
+        code=code,
     )
 
 

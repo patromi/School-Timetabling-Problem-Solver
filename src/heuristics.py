@@ -65,6 +65,10 @@ class Heuristic:
     # whose fragment an LLM chooses (src.llm.fragment). The solver drops the
     # heuristic when this guard is disabled, as it does for a guarded apply.
     guard: Any = None
+    # Source code of an LLM heuristic, where the solver needs it later: the
+    # fragment chooser's code goes into the prompt's memory of earlier
+    # choosers (--llm-memory, src.llm.fragment.select_memory).
+    code: str | None = None
 
 
 def move_random(solution: Solution, instance: Instance, rng: random.Random) -> Solution:
