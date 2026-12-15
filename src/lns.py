@@ -34,9 +34,19 @@ from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 
+from src.construct import linked_event_groups
 from src.cost import Cost
+from src.evaluation_index import (
+    EVENT,
+    EVENT_GROUP,
+    EVENT_PAIR,
+    RESOURCE,
+    ConstraintPoints,
+    PointId,
+)
 from src.evaluator_ref._cache import (
     INFEASIBILITY_WEIGHT,
+    _event_group_members,
     _referenced_ids,
     apply_cost_function,
     valid_start_time_ids,
@@ -334,6 +344,147 @@ def related_fragment(
     return choose
 
 
+@dataclass(frozen=True)
+class Fragment:
+    """Lessons to re-time and the days the rebuild may put them in (their
+    own days plus target days that are free to receive them)."""
+
+    events: list[int]
+    days: frozenset[str]
+
+
+def _point_events(instance: Instance, cp: ConstraintPoints, point: PointId) -> set[str]:
+    """Event ids whose times the cost of one point of application depends on;
+    empty for a resource point (its events are found through the resource)."""
+    if cp.kind == EVENT:
+        return {str(point)}
+    if cp.kind == EVENT_GROUP:
+        return set(_event_group_members(instance, str(point)))
+    if cp.kind == EVENT_PAIR:
+        pair = cp.constraint.applies_to.event_pairs[int(point)]
+        return {pair.first_event, pair.second_event}
+    return set()
+
+
+def _linked_partners(
+    instance: Instance, solution: Solution, picked: list[int]
+) -> list[int]:
+    """Pieces of LinkEvents partner events lined up with a picked piece (same
+    start, same duration): a rebuild should be able to move them together."""
+    groups = linked_event_groups(instance)
+    if not groups:
+        return []
+    group_of = {e: g for g in groups for e in g}
+    picked_set = set(picked)
+    out: list[int] = []
+    for k in picked:
+        se = solution.events[k]
+        group = group_of.get(se.event_ref)
+        if group is None:
+            continue
+        for j, other in enumerate(solution.events):
+            if (
+                j not in picked_set
+                and other.event_ref in group
+                and other.event_ref != se.event_ref
+                and other.time_ref == se.time_ref
+                and other.duration == se.duration
+            ):
+                picked_set.add(j)
+                out.append(j)
+    return out
+
+
+def violation_fragment(
+    max_events: int = DEFAULT_MAX_FRAGMENT,
+    max_days: int = DEFAULT_DAYS,
+    target_days: int = 1,
+) -> Callable[[Solution, Instance, random.Random, IncrementalEvaluator], Fragment]:
+    """Chooser built around the cost itself (any soft constraint type).
+
+    1. One point of application with a non-zero cost is drawn, with weight
+       its cost (a resource for LimitIdle/LimitBusy/ClusterBusy/
+       AvoidUnavailable, an event for PreferTimes, an event group for
+       SpreadEvents/LinkEvents). Its movable lessons are the seeds, taken
+       from at most `max_days` of their days.
+    2. `target_days` more days are opened: those where the seeds' resources
+       are least busy (ties at random), so a lesson can leave its day --
+       what LimitBusy, SpreadEvents and AvoidUnavailable usually need and
+       the same-day `resource_day_fragment` cannot do.
+    3. LinkEvents partners lined up with a seed join it; then lessons of the
+       open days sharing most resources with the fragment are added, as in
+       `grow_fragment`, up to `max_events`.
+
+    Points are read off the solver's IncrementalEvaluator (the per-point
+    costs it keeps anyway), so a draw costs no evaluation.
+    """
+
+    def choose(
+        solution: Solution,
+        instance: Instance,
+        rng: random.Random,
+        evaluator: IncrementalEvaluator,
+    ) -> Fragment:
+        empty = Fragment([], frozenset())
+        points = [
+            (cp, p, c)
+            for cp, p, c in evaluator.point_costs()
+            if not cp.constraint.required
+        ]
+        if not points:
+            return empty
+        cp, point, _ = rng.choices(points, [c for _, _, c in points])[0]
+        day_of = _day_of(instance)
+        movable = movable_events(instance, solution)
+        res_of = {k: event_resource_ids(instance, solution.events[k]) for k in movable}
+        if cp.kind == RESOURCE:
+            seeds = [k for k in movable if str(point) in res_of[k]]
+        else:
+            wanted = _point_events(instance, cp, point)
+            seeds = [k for k in movable if solution.events[k].event_ref in wanted]
+        if not seeds:
+            return empty
+        seed_days = sorted({day_of[solution.events[k].time_ref] for k in seeds})  # type: ignore[index]
+        source = set(rng.sample(seed_days, min(max_days, len(seed_days))))
+        seeds = [k for k in seeds if day_of[solution.events[k].time_ref] in source]  # type: ignore[index]
+        rng.shuffle(seeds)
+        picked = seeds[:max_events]
+        picked += _linked_partners(instance, solution, picked)[
+            : max_events - len(picked)
+        ]
+
+        # target days: least busy for the resources of the seeds
+        seed_res = {r for k in picked for r in res_of[k]}
+        load: Counter[str] = Counter()
+        for k in movable:
+            se = solution.events[k]
+            if se.time_ref is not None and seed_res.intersection(res_of[k]):
+                load[day_of[se.time_ref]] += se.duration or 1
+        others = sorted(set(day_of.values()) - source)
+        ranked = sorted(others, key=lambda d: (load[d], rng.random()))
+        days = frozenset(source) | frozenset(ranked[:target_days])
+
+        shared: Counter[str] = Counter(r for k in picked for r in res_of[k])
+        chosen = set(picked)
+        pool = [
+            k
+            for k in movable
+            if k not in chosen and day_of[solution.events[k].time_ref] in days  # type: ignore[index]
+        ]
+        while len(picked) < max_events and pool:
+            score, _, best = max(
+                (sum(shared[r] for r in res_of[k]), rng.random(), k) for k in pool
+            )
+            if score == 0:
+                break
+            picked.append(best)
+            pool.remove(best)
+            shared.update(res_of[best])
+        return Fragment(sorted(picked), days)
+
+    return choose
+
+
 def rebuild(  # noqa: C901 — one DFS with its bookkeeping
     solution: Solution,
     instance: Instance,
@@ -344,11 +495,13 @@ def rebuild(  # noqa: C901 — one DFS with its bookkeeping
     stats: Counter[str] | None = None,
     prune: bool = True,
     max_leaves: int = DEFAULT_MAX_LEAVES,
+    days: frozenset[str] | None = None,
 ) -> Solution | None:
     """Best re-timing of `fragment` (cost <= current), or None.
 
     `evaluator` must sit on `solution`; it is only probed, never committed.
-    The pieces stay inside the days they occupy now. `prune=False` turns the
+    The pieces may start in `days` (Day group ids) together with the days
+    they occupy now; by default only the latter. `prune=False` turns the
     bound off (for tests: the same best cost must come out, only slower).
     """
     if not fragment:
@@ -359,7 +512,9 @@ def rebuild(  # noqa: C901 — one DFS with its bookkeeping
     day_of = _day_of(instance)
     times = [t.id for t in instance.times]
     frag_set = set(fragment)
-    days = frozenset(day_of[solution.events[k].time_ref] for k in fragment)  # type: ignore[index]
+    days = frozenset(day_of[solution.events[k].time_ref] for k in fragment) | (  # type: ignore[index]
+        days or frozenset()
+    )
     res = {k: event_resource_ids(instance, solution.events[k]) for k in fragment}
     dur = {k: solution.events[k].duration or 1 for k in fragment}
 
@@ -536,6 +691,53 @@ def make_lns_heuristic(
 
 
 LNS_HEURISTIC: Heuristic = make_lns_heuristic()
+
+
+def violation_lns_move(
+    solution: Solution,
+    instance: Instance,
+    rng: random.Random,
+    evaluator: IncrementalEvaluator | None = None,
+    max_nodes: int = DEFAULT_MAX_NODES,
+    stats: Counter[str] | None = None,
+) -> Solution:
+    """lns_move with `violation_fragment`: the fragment comes from a point of
+    the soft cost and may move to other days. Feasible plans only, as
+    lns_move; ValueError when there is no move."""
+    ev = (
+        evaluator if evaluator is not None else IncrementalEvaluator(instance, solution)
+    )
+    if ev.cost.infeasibility > 0:
+        raise ValueError("lns: plan is infeasible")
+    fragment = _VIOLATION_CHOOSER(solution, instance, rng, ev)
+    result = rebuild(
+        solution,
+        instance,
+        rng,
+        fragment.events,
+        ev,
+        max_nodes=max_nodes,
+        stats=stats,
+        days=fragment.days,
+    )
+    if result is None:
+        raise ValueError("lns: no rebuild at most as good as the current plan")
+    return result
+
+
+_VIOLATION_CHOOSER = violation_fragment()
+
+VIOLATION_LNS_HEURISTIC = Heuristic(
+    id="lns_violation",
+    name="LNS: fragment around a soft violation, rebuilt by branch and bound",
+    protected=True,
+    apply=lambda sol, inst, rng: violation_lns_move(sol, inst, rng),
+    incremental_safe=True,
+    apply_with_evaluator=lambda sol, inst, rng, ev: violation_lns_move(
+        sol, inst, rng, evaluator=ev
+    ),
+    source="manual",
+)
 
 
 class AdaptiveSize:

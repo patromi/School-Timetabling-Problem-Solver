@@ -219,7 +219,7 @@ def test_experiments_lns_dimension(tmp_path: Path) -> None:
     if not ARCHIVE.exists():
         pytest.skip("brak archiwum XHSTT")
     out = tmp_path / "r.csv"
-    for lns in ("none", "random", "adaptive"):
+    for lns in ("none", "random", "adaptive", "violation"):
         r = experiments._run_one(
             "BR-SA-00",
             "ucb",
@@ -339,3 +339,154 @@ def test_adaptive_lns_runs_and_is_reproducible() -> None:
     assert first == run()
     assert len(first[0]) > 1  # rozmiar faktycznie się zmieniał
     assert first[1] <= evaluate_cost(instance, start).objective
+
+
+# ------------------------------------------------- LNS wokół naruszeń (#107)
+
+
+@pytest.mark.parametrize("instance_id", ["BR-SA-00", "GR-PA-08", "ZA-WD-09"])
+def test_point_costs_sum_to_cost(instance_id: str) -> None:
+    if not ARCHIVE.exists():
+        pytest.skip("brak archiwum XHSTT")
+    instance = _archive()[instance_id]
+    solution = build_greedy(instance, random.Random(0))
+    ev = IncrementalEvaluator(instance, solution)
+    points = ev.point_costs()
+    assert all(c > 0 for _, _, c in points)
+    assert sum(c for cp, _, c in points if cp.constraint.required) == ev.cost.infeasibility
+    assert sum(c for cp, _, c in points if not cp.constraint.required) == ev.cost.objective
+    assert points == IncrementalEvaluator(instance, solution).point_costs()
+
+
+def test_violation_fragment_shape() -> None:
+    from src.lns import _day_of, violation_fragment
+
+    instance, solution = _brazil(), _feasible_brazil()
+    day_of = _day_of(instance)
+    movable = set(movable_events(instance, solution))
+    chooser = violation_fragment(max_events=12, max_days=2, target_days=1)
+    ev = IncrementalEvaluator(instance, solution)
+    seen = 0
+    for seed in range(30):
+        frag = chooser(solution, instance, random.Random(seed), ev)
+        if not frag.events:
+            continue
+        seen += 1
+        assert set(frag.events) <= movable
+        assert len(frag.events) == len(set(frag.events)) <= 12
+        own = {day_of[solution.events[k].time_ref] for k in frag.events}  # type: ignore[index]
+        assert own <= frag.days
+        assert len(frag.days) <= 3
+    assert seen > 0
+
+
+def test_violation_fragment_reproducible() -> None:
+    from src.lns import violation_fragment
+
+    instance, solution = _brazil(), _feasible_brazil()
+    chooser = violation_fragment()
+    ev = IncrementalEvaluator(instance, solution)
+    a = [chooser(solution, instance, random.Random(s), ev) for s in range(5)]
+    b = [chooser(solution, instance, random.Random(s), ev) for s in range(5)]
+    assert a == b
+
+
+def test_violation_move_valid_and_moves_across_days() -> None:
+    from src.lns import _day_of, violation_lns_move
+
+    instance, solution = _brazil(), _feasible_brazil()
+    before = copy.deepcopy(solution)
+    current = evaluate_cost(instance, solution)
+    day_of = _day_of(instance)
+    moved = crossed = 0
+    for seed in range(40):
+        try:
+            result = violation_lns_move(solution, instance, random.Random(seed))
+        except ValueError:
+            continue
+        moved += 1
+        assert solution == before
+        assert len(result.events) == len(solution.events)
+        for old, new in zip(solution.events, result.events, strict=True):
+            assert (old.event_ref, old.duration, old.resources) == (
+                new.event_ref,
+                new.duration,
+                new.resources,
+            )
+            if old.time_ref != new.time_ref and day_of[old.time_ref] != day_of[new.time_ref]:  # type: ignore[index]
+                crossed += 1
+        cost = evaluate_cost(instance, result)
+        assert cost.infeasibility == 0
+        assert (cost.infeasibility, cost.objective) <= (
+            current.infeasibility,
+            current.objective,
+        )
+    assert moved > 0
+    assert crossed > 0  # lekcja może zmienić dzień -- tego nie umiał resource_day_fragment
+
+
+def test_pruning_with_target_days_keeps_the_best_rebuild() -> None:
+    from src.lns import violation_fragment
+
+    instance, solution = _brazil(), _feasible_brazil()
+    chooser = violation_fragment(max_events=7, target_days=1)
+    compared = 0
+    for seed in range(15):
+        ev0 = IncrementalEvaluator(instance, solution)
+        frag = chooser(solution, instance, random.Random(seed), ev0)
+        if not frag.events:
+            continue
+        found = []
+        for prune in (True, False):
+            stats: Counter[str] = Counter()
+            ev = IncrementalEvaluator(instance, solution)
+            result = rebuild(
+                solution,
+                instance,
+                random.Random(seed),
+                frag.events,
+                ev,
+                max_nodes=10**7,
+                max_leaves=10**7,
+                stats=stats,
+                prune=prune,
+                days=frag.days,
+            )
+            assert stats["complete"] == 1
+            found.append(None if result is None else evaluate_cost(instance, result))
+        if found[1] is not None:
+            compared += 1
+            assert found[0] is not None
+            assert (found[0].infeasibility, found[0].objective) == (
+                found[1].infeasibility,
+                found[1].objective,
+            )
+    assert compared > 0
+
+
+def test_linked_partners_join_the_fragment() -> None:
+    from src.construct import linked_event_groups
+    from src.lns import _linked_partners
+
+    if not ARCHIVE.exists():
+        pytest.skip("brak archiwum XHSTT")
+    instance = _archive()["ZA-WD-09"]
+    solution = build_greedy(instance, random.Random(0))
+    group = linked_event_groups(instance)[0]
+    k = next(i for i, se in enumerate(solution.events) if se.event_ref == group[0])
+    partners = _linked_partners(instance, solution, [k])
+    assert partners
+    se = solution.events[k]
+    for j in partners:
+        other = solution.events[j]
+        assert other.event_ref in group and other.event_ref != se.event_ref
+        assert (other.time_ref, other.duration) == (se.time_ref, se.duration)
+
+
+def test_violation_lns_declines_infeasible_plan() -> None:
+    from src.lns import violation_lns_move
+
+    instance = _brazil()
+    solution = build_greedy(instance, random.Random(0))
+    with pytest.raises(ValueError):
+        violation_lns_move(solution, instance, random.Random(0))

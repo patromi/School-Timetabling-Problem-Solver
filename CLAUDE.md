@@ -220,7 +220,18 @@ Pracuj etapami. Przed rozpoczęciem etapu przedstaw krótki plan plików i inter
 > CSV `llm_memory` jest w kluczu `--resume`. Pełny eksperyment: `scripts/slurm_lns_llm_full.sh`
 > (bez LNS / random / adaptive na 13 instancjach, `seed` / `seed+mem` / `frag` na 4; budżet
 > w iteracjach), analiza `scripts/analyze_lns_llm.py`, schemat `docs/img/lns_llm.png`
-> (`scripts/diagram_lns_llm.py`).
+> (`scripts/diagram_lns_llm.py`). Wynik (15.12.2026, `data/results/lns_llm_full_2026-12-15/ANALIZA.md`):
+> LNS random pomaga tam, gdzie jest plan wykonalny; adaptive ≤ random; `seed` vs random 19/2/19
+> (wygrane z większego udziału LNS w budżecie, bo każdy chooser to osobne ramię UCB); pamięć szkodzi.
+>
+> **LNS wokół naruszeń (15.12.2026, issue #107, `--lns violation`, opcja).** Po 100 tys. it. koszt
+> po LNS random to w dużej części typy, których domyślny fragment nie widzi (PreferTimes,
+> LimitBusyTimes, AvoidUnavailableTimes, SpreadEvents, LinkEvents), a lekcja nie mogła zmienić dnia.
+> `violation_fragment` losuje punkt naruszenia miękkiego z wagą jego kosztu (z
+> `IncrementalEvaluator.point_costs()`, bez dodatkowej ewaluacji), bierze jego lekcje z ≤ 2 dni,
+> otwiera 1 dzień docelowy (najmniej zajęty dla zasobów fragmentu), dokłada wyrównanych partnerów
+> LinkEvents i lekcje o wspólnych zasobach (≤ 16). `rebuild(days=...)` pozwala umieszczać lekcje
+> w dniach docelowych; dolne ograniczenie bez zmian (zostaje poprawne, test z `prune=False`).
 
 Obecnie zaimplementowany pipeline to construct + Late Acceptance Hill Climbing (LAHC), czyli **etap
 przejściowy sprzed powyższej specyfikacji** — nie ma jeszcze selektora RL (Etap 6) ani generatora LLM

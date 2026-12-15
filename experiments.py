@@ -150,7 +150,8 @@ class RunResult:
     gap_to_lb: int | None = None
     at_optimum: bool = False
     # LNS operator in the pool (--lns): "none", "random" (src.lns with the
-    # default fragment chooser) or "adaptive" (same, fragment size adapts).
+    # default fragment chooser), "adaptive" (same, fragment size adapts) or
+    # "violation" (fragment around a point of the soft cost).
     # Last column, so --resume on an older CSV only adds a trailing value.
     lns: str = "none"
     # --llm-memory: the fragment chooser prompt shows the earlier choosers
@@ -387,6 +388,12 @@ def _run_one(
         from src.lns import make_adaptive_lns_heuristic
 
         base_pool.append(make_adaptive_lns_heuristic())
+    elif lns == "violation":
+        # fragment around a point of the soft cost, may move to other days
+        # (src.lns.violation_fragment, issue #107)
+        from src.lns import VIOLATION_LNS_HEURISTIC
+
+        base_pool.append(VIOLATION_LNS_HEURISTIC)
     elif lns != "none":
         raise ValueError(f"unknown --lns value {lns!r}")
 
@@ -858,13 +865,15 @@ def main() -> None:
     parser.add_argument(
         "--lns",
         nargs="+",
-        choices=["none", "random", "adaptive"],
+        choices=["none", "random", "adaptive", "violation"],
         default=["none"],
         help=(
             "LNS operator in the pool (src/lns.py), a dimension of the matrix: "
             "none (default) or random (fragment of 4 resources x 2 days chosen "
             "at random, the baseline for --llm-variants frag) or adaptive (the same, "
-            "with the lesson cap adapting between 8 and 24 to search outcomes)"
+            "with the lesson cap adapting between 8 and 24 to search outcomes) or "
+            "violation (fragment around a point of the soft cost, of any "
+            "constraint type, with one more day the lessons may move to)"
         ),
     )
     parser.add_argument(

@@ -20,11 +20,12 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from scipy.stats import wilcoxon
 
-ORDER = ["none", "random", "adaptive", "seed", "seed+mem", "frag"]
+ORDER = ["none", "random", "adaptive", "violation", "seed", "seed+mem", "frag"]
 LABEL = {
     "none": "bez LNS",
     "random": "LNS random",
     "adaptive": "LNS adaptive",
+    "violation": "LNS violation",
     "seed": "LLM seed",
     "seed+mem": "LLM seed + pamięć",
     "frag": "LLM frag",
@@ -32,6 +33,8 @@ LABEL = {
 PAIRS = [
     ("random", "none"),
     ("adaptive", "random"),
+    ("violation", "random"),
+    ("violation", "none"),
     ("seed", "random"),
     ("seed+mem", "seed"),
     ("seed+mem", "random"),
@@ -92,7 +95,7 @@ def main() -> None:
                 if r["infeasibility_after"] == "0"
             ]
             gaps = [int(r["gap_to_lb"]) for r in runs if r.get("gap_to_lb")]
-            llm = c not in ("none", "random", "adaptive")
+            llm = c not in ("none", "random", "adaptive", "violation")
 
             def avg(key: str, rs: list[dict[str, str]] = runs) -> str:
                 return f"{mean(float(r[key]) for r in rs):.1f}"
