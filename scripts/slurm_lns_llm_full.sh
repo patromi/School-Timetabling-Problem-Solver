@@ -13,8 +13,13 @@
 
 #SBATCH -J lns_llm_full
 #SBATCH -p obl
-#SBATCH --exclusive
-#SBATCH --mem 0
+# bez --exclusive: cały węzeł bywa niedostępny przez 1-2 zajęte wątki innych
+# zadań; liczba workerów idzie z przydzielonych wątków (nadpisz z CLI, np.
+# sbatch -c 90 --mem=80G -p pmem ...)
+#SBATCH --nodes=1
+#SBATCH --ntasks=1
+#SBATCH --cpus-per-task=250
+#SBATCH --mem=96G
 #SBATCH -t 13:00:00
 #SBATCH -o slurm_lns_llm_full_%j.out
 #SBATCH -e slurm_lns_llm_full_%j.err
@@ -33,16 +38,19 @@ export OPENAI_MODEL="${VLLM_MODEL:-deepseek-r1}"
 # był już mierzony (08.12 i 15.12.2026), żeby zmieścić się w przepustowości R1
 export EXP_STATIC_INSTANCES="${EXP_STATIC_INSTANCES:-BR-SA-00 BR-SM-00 BR-SN-00 FI-WP-06 FI-MP-06 FI-PB-98 GR-P3-10 GR-PA-08 GR-H1-97 ZA-LW-09 ZA-WD-09 IT-I4-96 KS-PR-11}"
 export EXP_LLM_INSTANCES="${EXP_LLM_INSTANCES:-BR-SA-00 GR-PA-08 FI-WP-06 FI-MP-06}"
-# 256 wątków: faza A (390 przebiegów) dostaje większość, fazy LLM po 40
-# (wszystkie przebiegi fazy naraz; czekają głównie na R1); reszta wątków
-# dla podprocesów sandboksa przy walidacji kodu od LLM
-export EXP_W_STATIC="${EXP_W_STATIC:-130}"
-export EXP_W_LLM="${EXP_W_LLM:-40}"
+# fazy LLM po CPUS/6 workerów (najwyżej 40: tyle przebiegów ma faza; czekają
+# głównie na R1), faza A (390 przebiegów) dostaje resztę bez 10 wątków dla
+# podprocesów sandboksa przy walidacji kodu od LLM
+CPUS="${SLURM_CPUS_PER_TASK:-$(nproc)}"
+W_LLM_DEFAULT=$(( CPUS / 6 < 40 ? CPUS / 6 : 40 ))
+export EXP_W_LLM="${EXP_W_LLM:-$W_LLM_DEFAULT}"
+export EXP_W_STATIC="${EXP_W_STATIC:-$(( CPUS - 3 * EXP_W_LLM - 10 ))}"
 
 echo "=== LNS bez LLM / z LLM (PUT cluster) ==="
 echo "Node    : $(hostname) ($(nproc) wątków)  Job: $SLURM_JOB_ID"
 echo "Project : $PROJ ($(git rev-parse --short HEAD), $(git rev-parse --abbrev-ref HEAD))"
 echo "LLM     : $OPENAI_MODEL @ $OPENAI_BASE_URL"
+echo "Wątki   : $CPUS (workery: A $EXP_W_STATIC, fazy LLM po $EXP_W_LLM)"
 curl -sf -m 10 "$OPENAI_BASE_URL/models" > /dev/null \
     && echo "R1 odpowiada." \
     || echo "UWAGA: R1 jeszcze nie odpowiada; fazy z LLM poczekają do 30 min."
