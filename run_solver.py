@@ -18,7 +18,12 @@ import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
-from src.acceptance import AcceptanceCriterion, AutoSAAcceptance, LAHCAcceptance
+from src.acceptance import (
+    AcceptanceCriterion,
+    AutoSAAcceptance,
+    LAHCAcceptance,
+    LexicographicSAAcceptance,
+)
 from src.lfs_sync import pull_generated as _lfs_pull
 from src.construct import build_greedy, build_initial
 from src.evaluator_ref import evaluate_constraint_costs, resolve_occurrences
@@ -28,7 +33,12 @@ from src.lahc import RunStats, run_lahc
 from src.llm.operator import LLM_OPERATOR_HEURISTICS
 from src.llm.pool import DEFAULT_N_CANDIDATES, GenerationStats
 from src.llm.prompt import VARIANT_A
-from src.selectors import EpsilonGreedySelector, RandomSelector, UCBSelector
+from src.selectors import (
+    DiscountedUCBSelector,
+    EpsilonGreedySelector,
+    RandomSelector,
+    UCBSelector,
+)
 from src.solve_log import SolveLogger
 from src.model import Instance, Solution, SolutionGroup
 from src.parser import parse_archive
@@ -285,9 +295,9 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
         help="Id instancji (np. AU-BG-98). Pomin, by wypisac liste.",
     )
     parser.add_argument("--archive", type=Path, default=DEFAULT_ARCHIVE)
-    parser.add_argument("--selector", type=str, choices=["random", "epsilon-greedy", "ucb"], default="ucb", help="Heuristic selector type (domyslnie ucb)")
-    parser.add_argument("--acceptance", type=str, choices=["lahc", "sa"], default="sa",
-                        help="Kryterium akceptacji: Simulated Annealing (domyslnie) lub Late Acceptance HC (opcja historyczna)")
+    parser.add_argument("--selector", type=str, choices=["random", "epsilon-greedy", "ucb", "ucb-discounted"], default="ucb", help="Heuristic selector type (domyslnie ucb; ucb-discounted = Discounted UCB z PR #92)")
+    parser.add_argument("--acceptance", type=str, choices=["lahc", "sa", "sa-lex"], default="sa",
+                        help="Kryterium akceptacji: Simulated Annealing (sa, domyslnie), dwutrybowe leksykograficzne SA z PR #92 (sa-lex) lub LAHC (opcja historyczna)")
     parser.add_argument("--iterations", type=int, default=30_000)
     parser.add_argument("--time-limit", type=float, default=None,
                         help="Max wall-clock seconds (overrides --iterations as a stopping criterion)")
@@ -411,8 +421,20 @@ def main(argv: list[str] | None = None) -> None:
         f"Zasoby={len(instance.resources)}  Ograniczenia={len(instance.constraints)}\n"
     )
 
-    if args.acceptance == "sa":
+    if args.acceptance == "sa-lex":
         acceptance_obj: AcceptanceCriterion = (
+            LexicographicSAAcceptance(
+                time_budget=args.time_limit,
+                reheat=args.reheat,
+            )
+            if args.time_limit is not None
+            else LexicographicSAAcceptance(
+                iteration_budget=args.iterations,
+                reheat=args.reheat,
+            )
+        )
+    elif args.acceptance == "sa":
+        acceptance_obj = (
             AutoSAAcceptance(
                 t0_factor=args.sa_t0_factor,
                 time_budget=args.time_limit,
@@ -457,6 +479,8 @@ def main(argv: list[str] | None = None) -> None:
     selector_obj: RandomSelector | EpsilonGreedySelector | UCBSelector
     if args.selector == "epsilon-greedy":
         selector_obj = EpsilonGreedySelector()
+    elif args.selector == "ucb-discounted":
+        selector_obj = DiscountedUCBSelector()
     elif args.selector == "ucb":
         selector_obj = UCBSelector()
     else:

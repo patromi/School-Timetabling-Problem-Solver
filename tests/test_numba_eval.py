@@ -2,6 +2,7 @@ import random
 from pathlib import Path
 
 import pytest
+from src.acceptance import LexicographicSAAcceptance
 from src.construct import build_greedy, build_initial
 from src.cost import evaluate_cost
 from src.evaluator_ref import evaluate_constraint_costs
@@ -11,6 +12,7 @@ from src.lahc import INCREMENTAL, NUMBA, run_lahc
 from src.model import Instance, Solution, SolutionEvent
 from src.numba_eval import NumbaIncrementalEvaluator
 from src.parser import parse_archive
+from src.selectors import DiscountedUCBSelector
 
 FIXTURES = Path(__file__).parent / "fixtures"
 
@@ -113,6 +115,34 @@ def test_numba_lahc_matches_incremental_trajectory_exactly(fixture: str) -> None
         initial,
         random.Random(42),
         max_iterations=300,
+        evaluation=NUMBA,
+    )
+
+    assert cost_nb == cost_inc
+    assert best_nb.events == best_inc.events
+    assert evaluate_cost(instance, best_nb).as_scalar() == cost_nb
+
+
+def test_numba_matches_incremental_with_discounted_ucb_and_salex() -> None:
+    instance = _instance("BrazilInstance1.xml")
+    initial = build_greedy(instance, random.Random(0))
+
+    best_inc, cost_inc = run_lahc(
+        instance,
+        initial,
+        random.Random(7),
+        max_iterations=300,
+        selector=DiscountedUCBSelector(),
+        acceptance=LexicographicSAAcceptance(iteration_budget=300),
+        evaluation=INCREMENTAL,
+    )
+    best_nb, cost_nb = run_lahc(
+        instance,
+        initial,
+        random.Random(7),
+        max_iterations=300,
+        selector=DiscountedUCBSelector(),
+        acceptance=LexicographicSAAcceptance(iteration_budget=300),
         evaluation=NUMBA,
     )
 

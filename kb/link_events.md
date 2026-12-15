@@ -34,12 +34,17 @@ between events and explicitly synchronise their time assignments.
 
 ## Useful data available in `instance` and `solution`
 ```python
-# Occupied slots for a solution event of duration d starting at time_ref t:
-time_ids = [t.id for t in instance.times]
-pos = {t: i for i, t in enumerate(time_ids)}
-start = pos[se.time_ref]
-occupied = set(time_ids[start : start + se.duration])
+# Events of the constraint (event groups and Courses resolved). Each event
+# group of the constraint is linked separately; to split them, call it on
+# one group: constraint_event_refs(instance, dataclasses.replace(constraint,
+# applies_to=dataclasses.replace(constraint.applies_to, event_groups=[g])))
+in_scope = set(constraint_event_refs(instance, constraint))
+members = [se for se in solution.events if se.event_ref in in_scope]
 
-# Valid start times for an event of given duration
-slots = valid_start_time_ids(instance, duration)  # already in globals
+# Occupied slot indices of a solution event (also for a fixed time)
+occupied = set(time_slots(instance, se))
+
+# Only events with a time_ref can be moved (None = time fixed by the instance);
+# valid start times for an event of given duration (already available)
+starts = valid_start_time_ids(instance, se.duration)
 ```

@@ -36,16 +36,19 @@ relocating an event actually changes the set of active days.
 
 ## Useful data available in `instance` and `solution`
 ```python
-# Map time_id -> list of group_ids (including Day groups)
-time_to_groups = {t.id: t.group_refs for t in instance.times}
+# The constraint's time groups and limits (params values are strings)
+groups = [tg["reference"] for tg in constraint.params["TimeGroups"]]
+maximum = int(constraint.params.get("Maximum", 10**9))
+slot_groups = [set(t.group_refs) for t in instance.times]  # slot index -> group ids
 
-# Which days is a resource currently active on?
-active_days = set()
+# Which of these groups is a resource active in? (all slots of each event,
+# all resources of each event, also events with a time fixed by the instance)
+active = set()
 for se in solution.events:
-    for er in se.resources:
-        if er.resource_ref == target_resource_id and se.time_ref is not None:
-            active_days.update(instance.times[...].group_refs)
+    if target_resource_id in event_resource_ids(instance, se):
+        for slot in time_slots(instance, se):
+            active |= slot_groups[slot] & set(groups)
 
-# Valid start times for an event of given duration
-slots = valid_start_time_ids(instance, duration)  # already in globals
+# Valid start times for an event of given duration (already available)
+starts = valid_start_time_ids(instance, se.duration)
 ```

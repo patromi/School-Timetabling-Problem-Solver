@@ -24,7 +24,7 @@ participate in a clash, so most moves are wasted.  A targeted repair that
    - Build a conflict graph: nodes = events, edge = shared resource at
      overlapping time.
    - Pick the event with the highest degree (most conflicts).
-   - Relocate it to its best available slot (lowest cost after move).
+   - Relocate it to a start time where none of its resources is busy.
 
 3. **Swap-based repair**
    - Find two events that clash on resource R.
@@ -38,13 +38,20 @@ participate in a clash, so most moves are wasted.  A targeted repair that
 # All time ids in order
 time_ids = [t.id for t in instance.times]
 
-# Events assigned to a resource: iterate solution.events and check resources
-for se in solution.events:
-    for er in se.resources:
-        if er.resource_ref == target_resource_id:
-            ...
+# Who uses which slot: event_resource_ids gives ALL resources of an event
+# (most are preassigned on the instance event, NOT in se.resources);
+# time_slots gives the slot indices it occupies (its whole duration)
+from collections import defaultdict
+busy = defaultdict(list)          # (resource_id, slot) -> [index in solution.events]
+for i, se in enumerate(solution.events):
+    for r in event_resource_ids(instance, se):
+        for slot in time_slots(instance, se):
+            busy[(r, slot)].append(i)
+clashing = sorted({i for idx in busy.values() if len(idx) > 1 for i in idx})
 
-# Valid start times for an event of given duration
-from src.evaluator_ref import valid_start_time_ids  # already in globals
-slots = valid_start_time_ids(instance, duration)
+# Only events with a time_ref can be moved (None = time fixed by the instance)
+movable = [i for i in clashing if solution.events[i].time_ref is not None]
+
+# Valid start times for an event of given duration (already available)
+starts = valid_start_time_ids(instance, solution.events[i].duration)
 ```

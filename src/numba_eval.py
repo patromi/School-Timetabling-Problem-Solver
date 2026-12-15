@@ -34,7 +34,7 @@ from src.evaluator_ref import (
     resolve_occurrence,
     resolve_occurrences,
 )
-from src.incremental import StructuralChangeError
+from src.incremental import StructuralChangeError, record_probes
 from src.model import Event, Instance, Solution
 
 _UNBOUNDED = 10**9
@@ -2052,6 +2052,7 @@ class NumbaIncrementalEvaluator:
         transaction.open = False
 
     def probe(self, candidate: Solution) -> Cost:
+        record_probes(1)
         try:
             tx = self.evaluate(candidate)
         except StructuralChangeError:
@@ -2077,6 +2078,7 @@ class NumbaIncrementalEvaluator:
         """Returns the time_ref from `candidate_time_ids` minimizing total_cost
         when `solution.events[solution_event_index]` is moved there (ties broken
         by earliest entry, matching `_best_time_for_event`)."""
+        record_probes(len(candidate_time_ids))
         c = self._compiled
         k = self._occ_of_solution_event[solution_event_index]
         t_map = c.time_id_to_idx
