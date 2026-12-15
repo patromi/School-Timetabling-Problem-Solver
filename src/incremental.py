@@ -59,6 +59,24 @@ from src.evaluator_ref import (
 from src.model import Instance, Solution
 
 _UNBOUNDED = 10**9
+_TOTAL_PROBES: int = 0
+
+
+def total_probes_done() -> int:
+    """Process-lifetime call counter for IncrementalEvaluator.probe().
+
+    The absolute value is not deterministic (depends on how many probes
+    were made before this call in the process lifetime).  Only the
+    per-step delta — difference between two consecutive calls — is
+    meaningful for work-scaling heuristics.
+    """
+    return _TOTAL_PROBES
+
+
+def record_probes(count: int = 1) -> None:
+    """Record `count` candidate probes for work-scaling (e.g. from Numba)."""
+    global _TOTAL_PROBES
+    _TOTAL_PROBES += count
 
 
 class StructuralChangeError(Exception):
@@ -342,6 +360,7 @@ class IncrementalEvaluator:
         """Cost of `candidate`, leaving the state untouched. Falls back to a
         throwaway full evaluation if the candidate isn't structurally
         compatible."""
+        record_probes(1)
         try:
             transaction = self.evaluate(candidate)
         except StructuralChangeError:

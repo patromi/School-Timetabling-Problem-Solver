@@ -139,6 +139,47 @@ Pracuj etapami. Przed rozpoczęciem etapu przedstaw krótki plan plików i inter
 > się tylko podział jednego zdarzenia w konstruktorze). Po każdej zmianie ewaluatora uruchom skrypt
 > weryfikacji — test jednostkowy nie zastąpi porównania z HSEval na prawdziwych instancjach.
 
+> **Uszczelnienie pipeline'u LLM (06.12.2026, issue #97).** Kod od LLM-a działa w jednej przestrzeni
+> nazw (`sandbox.exec_namespace`) w kroku 2, kroku 4 i w pętli. Krok 2/3 to 5 wywołań w podprocesie
+> z pełną kontrolą struktury (`sandbox.structure_error`: te same `event_ref`/`duration`/zasoby, legalne
+> starty, nietknięte wejście i instancja). Krok 4 odrzuca heurystyki, które nic nie zmieniają. Każda
+> heurystyka LLM w puli jest owinięta w `src/llm/guard.py` (kopia wejścia, dowolny wyjątek albo zły wynik
+> → nieudany ruch, limit czasu przez SIGALRM, usunięcie po 3 błędach; liczniki `llm_runtime_errors`,
+> `llm_dropped`). Kod LLM może zmieniać **tylko czasy**. Funkcje `event_resource_ids`/`time_slots`
+> (`src/llm/helpers.py`) dają pełne zasoby zdarzenia; bez nich DeepSeek-R1 szukał kolizji w samym
+> `SolutionEvent.resources` (puste przy zasobach przypisanych z góry) i nic nie przesuwał.
+> Najlepsze parametry ze strojenia (runda 4, F-race, `data/results/tuning_v4/best_config.json`) są
+> zapisane w `configs/tuned.json` i od 07.12.2026 są **domyślne w `experiments.py`**: UCB c 0.00148,
+> alpha 0.00157, premia 0.791, nagroda `lex`, idle 8596, SA T0 0.00933 → t_end 0.0101;
+> epsilon-greedy eps 0.5, alpha 0.024; random tylko SA. Domyślna konfiguracja wyłącza się sama (z
+> komunikatem) przy `--preset`, akceptacji innej niż `sa`, selektorze spoza pliku (ablacje typu
+> `ucb-c=0.1`) albo ręcznym `--idle-limit`/`--reheat`/`--untuned-sa`/`--perturbations`;
+> `--tuned none` wyłącza ją wprost, `--tuned <plik>` podaje inny wynik strojenia.
+> **PR #92 (MartinDuck, scalony 07.12.2026) bez zmiany domyślnych:** `--selectors ucb-discounted`
+> (`DiscountedUCBSelector`, gamma 0.997, nagroda lex + tłumienie kosztu pracy; `ucb-discounted-g=<gamma>`)
+> i `--acceptance sa-lex` (`LexicographicSAAcceptance`, dwutrybowe SA na parze (twarde, miękkie) z
+> kalibracją z próbkowania) to opcje; `ucb` i `sa` znaczą to samo co wcześniej (też w `run_solver.py`).
+> Naprawa `kempe_chain_move` (dwudzielny łańcuch, zdarzenia wielogodzinne) i szybszy `ruin_and_recreate`
+> działają zawsze, więc **wyniki sprzed scalenia (strojenie, test4) liczono na starym Kempem**.
+> Porównanie: `scripts/slurm_compare_ucb_variants.sh` (dostrojone vs `ucb-discounted` z `sa-lex`/`sa`).
+> pliki LLM (kod, replay, cache) idą do `--llm-dir` (domyślnie `<output>_llm/`), żeby nowy eksperyment
+> nie odtwarzał heurystyk ze starego. Audyt dowolnego korpusu: `scripts/audit_llm_corpus.py`.
+> Nowa heurystyka w UCB (`add_heuristic`) startuje z Q równym najlepszemu Q wypróbowanych heurystyk
+> w danym stanie (stałe 0.5 przy dostrojonym alpha = 0.00157 dało dwóm bezużytecznym heurystykom R1
+> 54% pozostałego budżetu); wymuszona eksploracja (n = 0) nadal wybiera ją najpierw.
+>
+> **Warianty promptu i tryb ruchów (07.12.2026, issue #97).** `--llm-variants a/b/rag` to trzy wersje
+> promptu w trybie „LLM pisze heurystykę” (a: agregaty, b: + przykłady kolizji, rag: + plik z `kb/`
+> wybrany regułowo po typie ograniczenia twardego o największym łącznym koszcie). Kod LLM dostaje też
+> `constraint_event_refs`/`constraint_resource_ids` (grupy zdarzeń to głównie Courses, których nie ma
+> w `Event.group_refs`); `event_ref` nie jest unikalny (zdarzenia dzielone na kawałki). Fragmenty kodu
+> z `kb/` są uruchamiane w sandboksie w `tests/test_llm_variants.py`. `--llm-operator 1/2/3/all` to
+> osobny tryb „LLM robi ruchy” (`src/llm/operator.py`): działa też bez generatora, każdy błąd to
+> nieudane wywołanie, czas LLM nie liczy się do budżetu, kawałki zdarzeń mają własne id (`e<indeks>`);
+> liczniki `llm_op_calls/improved/failures`. Na R1 (06–07.12.2026) heurystyki przechodziły 17/30
+> (a 4, b 6, rag 7 na 10), a operatory ruchów nie poprawiły planu ani razu (naprawiają tylko naruszenia
+> twarde, a dostrojony solver często dochodzi do planu wykonalnego przed pierwszą stagnacją).
+
 Obecnie zaimplementowany pipeline to construct + Late Acceptance Hill Climbing (LAHC), czyli **etap
 przejściowy sprzed powyższej specyfikacji** — nie ma jeszcze selektora RL (Etap 6) ani generatora LLM
 (Etap 7); akceptacja kandydatów działa wg reguły LAHC (Burke & Bykov), nie symulowanego wyżarzania z
@@ -223,6 +264,21 @@ Module responsibilities inside `src/`:
 - `construct.py` — greedy initial-solution builder; fills every unassigned time/resource slot arbitrarily but
   structurally validly (respects `SplitEventsConstraint` bounds, resource types, non-overflowing time spans).
   An event longer than any day is split into pieces that have a valid start (ZA-LW-09, ZA-WD-09).
+  In an instance with no `SplitEventsConstraint` at all, an event covered by a `SpreadEventsConstraint`
+  goes into one-period pieces (08.12.2026; of the 25 instances this changes only ZA-WD-09). In whole
+  pieces no ZA-WD-09 class fits its 6×7 week, so every run kept ≥ 42 clashes; results on ZA-WD-09 from
+  before this change are bounded by that and not comparable.
+  `linked_event_groups` lists the LinkEvents groups (members in instance order: the group lookup is a
+  set, and its order would make runs irreproducible). Both constructors start the k-th piece of every
+  event in a group on the same time (`build_greedy` places such pieces as one unit), and the
+  `linked_move` heuristic moves them together (08.12.2026). On ZA-WD-09 LinkEvents was 91% of the soft
+  cost; GR-H1-97/GR-P3-10/GR-PA-08 have it as a Required constraint, so results there change too.
+  A `Heuristic` with `applicable` set is left out of the pool by `run_lahc` on instances where it is
+  false, so instances without LinkEvents keep exactly their pool, construction and results.
+  Also link-aware since then: `move_best` moves a piece together with its partners lined up on the same
+  time (`_aligned_partners`), and `kempe_chain` couples soft LinkEvents too (before: Required only).
+  `split_resize` is left out where no event can be split in more than one way (`_has_resizable_event`;
+  in scope: GR-H1-97, GR-P3-10, GR-PA-08, ZA-WD-09), where it only raised or scattered pieces.
 - `moves.py` — local-search moves (`time_reassign_move`, `time_swap_move`, `resource_reassign_move`) used by
   LAHC. Each returns a *new* `Solution` built via `dataclasses.replace` + structural sharing rather than a deep
   copy — deep-copying the whole solution was profiled as a major hot spot on large instances.

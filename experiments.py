@@ -21,6 +21,7 @@ EXP-L1 — static pool vs LLM pool mode:
 
 import argparse
 import csv
+import json
 import os
 import random
 import sys
@@ -29,7 +30,7 @@ from collections.abc import Sequence
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from dataclasses import dataclass, fields
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from src.acceptance import AcceptanceCriterion
@@ -39,6 +40,9 @@ if TYPE_CHECKING:
 from src.lfs_sync import pull_generated as _lfs_pull
 
 DEFAULT_ARCHIVE = Path(__file__).parent / "data" / "xhstt2014" / "XHSTT-2014.xml"
+# Best parameters of the selector tuning (round 4, data/results/tuning_v4), the
+# default configuration of every experiment; --tuned none switches it off.
+DEFAULT_TUNED_CONFIG = Path(__file__).parent / "configs" / "tuned.json"
 DEFAULT_INSTANCES = ["BR-SA-00", "ZA-WD-09", "AU-SA-96"]
 DEFAULT_SELECTORS = ["random", "epsilon-greedy", "ucb"]
 DEFAULT_ACCEPTANCE = ["sa"]
@@ -163,6 +167,15 @@ class RunResult:
     llm_s: float = 0.0
     # direct LLM operator variant: none / 1 / 2 / 3 / all
     llm_op: str = "none"
+    # LLM requests without an answer; failed calls of LLM heuristics in the
+    # solver loop and heuristics removed for them (src.llm.guard)
+    llm_call_failures: int = 0
+    llm_runtime_errors: int = 0
+    llm_dropped: int = 0
+    # LLM move operators (--llm-operator): calls, improving calls, failures
+    llm_op_calls: int = 0
+    llm_op_improved: int = 0
+    llm_op_failures: int = 0
 
 
 def _apply_preset(args: argparse.Namespace) -> None:
@@ -194,6 +207,17 @@ def _make_selector(selector_name: str) -> "HeuristicSelector":
 
     if selector_name == "epsilon-greedy":
         return EpsilonGreedySelector()
+    if selector_name == "ucb-discounted":
+        # PR #92: Discounted UCB (gamma 0.997) with the lexicographic reward
+        # and work scaling chosen by run_lahc (reward_mode=None)
+        from src.selectors import DiscountedUCBSelector
+
+        return DiscountedUCBSelector()
+    if selector_name.startswith("ucb-discounted-g="):
+        from src.selectors import DiscountedUCBSelector
+
+        gamma = float(selector_name.removeprefix("ucb-discounted-g="))
+        return DiscountedUCBSelector(gamma=gamma)
     if selector_name == "epsilon-greedy-e02":
         return EpsilonGreedySelector(epsilon=0.2)
     if selector_name in ("ucb", "ucb-lex"):
@@ -216,8 +240,53 @@ def _make_selector(selector_name: str) -> "HeuristicSelector":
         return UCBSelector(alpha=float(selector_name.removeprefix("ucb-alpha=")))
     if selector_name.startswith("ucb-c="):
         return UCBSelector(c=float(selector_name.removeprefix("ucb-c=")))
+    if selector_name == "llm-policy":
+        # 3-phase pipeline: placeholder; _run_one replaces it with LLMPolicySelector
+        return UCBSelector()
     # ucb-preprocessing is handled in _run_one (needs instance access)
     return RandomSelector()
+
+
+def _tuned_selector(name: str, cfg: dict[str, Any]) -> "HeuristicSelector":
+    """Selector with the parameters of a tuning result (best_config.json of
+    scripts/tune_selector.py, see --tuned), built as in that script."""
+    from src.selectors import EpsilonGreedySelector, RandomSelector, UCBSelector
+
+    if name == "random":
+        return RandomSelector()
+    if name == "epsilon-greedy":
+        return EpsilonGreedySelector(epsilon=cfg["epsilon"], alpha=cfg["eps_alpha"])
+    if name in ("ucb", "ucb-lex"):
+        return UCBSelector(
+            c=cfg["c"], alpha=cfg["alpha"], collapse_stagnation=cfg["states"] == 2
+        )
+    raise ValueError(f"--tuned nie obsługuje selektora {name!r}")
+
+
+def _preprocessing_selector(
+    instance: Any, pool: list[Any], tuned: dict[str, Any] | None
+) -> tuple["HeuristicSelector", list[Any]]:
+    """UCB with the initial Q map and pool filter of src.preprocessing; with a
+    tuning result also its c, alpha and states, as in scripts/tune_selector.py."""
+    from src.preprocessing import (
+        analyze_instance,
+        filter_heuristic_pool,
+        get_initial_q_map,
+    )
+    from src.selectors import UCBSelector
+
+    profile = analyze_instance(instance)
+    q_map = get_initial_q_map(profile)
+    if tuned is None:
+        selector = UCBSelector(initial_q_map=q_map)
+    else:
+        selector = UCBSelector(
+            initial_q_map=q_map,
+            c=tuned["c"],
+            alpha=tuned["alpha"],
+            collapse_stagnation=tuned["states"] == 2,
+        )
+    return selector, filter_heuristic_pool(profile, pool)
 
 
 def _sa_t0(selector_name: str, untuned: bool = False) -> float:
@@ -234,9 +303,28 @@ def _make_acceptance(
     selector_name: str = "",
     reheat: str = "remaining",
     untuned_sa: bool = False,
+    salex_p0_hard: float | None = None,
+    salex_p0_soft: float | None = None,
 ) -> "AcceptanceCriterion":
-    from src.acceptance import AutoSAAcceptance, LAHCAcceptance
+    from src.acceptance import (
+        AutoSAAcceptance,
+        LAHCAcceptance,
+        LexicographicSAAcceptance,
+    )
 
+    if acceptance_name == "sa-lex":
+        # PR #92: two-mode SA on the (hard, soft) pair, temperatures
+        # calibrated from the neighbourhood (run_lahc calls calibrate)
+        kwargs: dict[str, object] = {
+            "time_budget": time_limit,
+            "iteration_budget": iteration_budget,
+            "reheat": reheat,
+        }
+        if salex_p0_hard is not None:
+            kwargs["p0_hard"] = salex_p0_hard
+        if salex_p0_soft is not None:
+            kwargs["p0_soft"] = salex_p0_soft
+        return LexicographicSAAcceptance(**kwargs)  # type: ignore[arg-type]
     if acceptance_name == "lahc-L10":
         return LAHCAcceptance(10)
     if acceptance_name == "lahc-L100":
@@ -279,13 +367,23 @@ def _run_one(
     reheat: str = "remaining",
     untuned_sa: bool = False,
     llm_op: str = "none",
+    tuned: dict[str, Any] | None = None,
+    salex_p0_hard: float | None = None,
+    salex_p0_soft: float | None = None,
+    save_xml_dir: "str | None" = None,
+    initial_xml: "str | None" = None,
     evaluation: str = "numba",
 ) -> RunResult:
     """Run one solver configuration. Imports inside so ProcessPoolExecutor
-    can spawn cleanly without pickling the module-level state."""
+    can spawn cleanly without pickling the module-level state.
+
+    `tuned` (the selector's entry of a tuning result, --tuned) overrides the
+    selector parameters, SA T0 and final temperature, idle limit, reward,
+    best bonus and perturbations with the tuned values."""
     import json
     from pathlib import Path as _Path
 
+    import src.lahc as lahc_module
     from src.construct import build_greedy, build_initial
     from src.cost import cost_by_constraint_type
     from src.evaluator_ref import INFEASIBILITY_WEIGHT, evaluate_cost_components
@@ -297,8 +395,16 @@ def _run_one(
     instance = _load_archive_instances(DEFAULT_ARCHIVE)[instance_id]
 
     rng = random.Random(seed)
-    build = build_greedy if construct == "greedy" else build_initial
-    initial = build(instance, rng)
+    if initial_xml is not None:
+        from src.parser import parse_solution_groups
+
+        soln_groups = parse_solution_groups(
+            _Path(initial_xml).read_text(encoding="utf-8")
+        )
+        initial = soln_groups[0].solutions[0]
+    else:
+        build = build_greedy if construct == "greedy" else build_initial
+        initial = build(instance, rng)
     init_costs: tuple[int, ...] | None = None
     if evaluation == "numba":
         from src.numba_eval import NumbaIncrementalEvaluator
@@ -313,23 +419,44 @@ def _run_one(
     base_pool = [h for h in MANUAL_HEURISTICS if h.id not in exclude_heuristics]
 
     if selector_name == "ucb-preprocessing":
-        from src.preprocessing import (
-            analyze_instance,
-            filter_heuristic_pool,
-            get_initial_q_map,
-        )
-        from src.selectors import UCBSelector
-
-        profile = analyze_instance(instance)
-        q_map = get_initial_q_map(profile)
-        selector = UCBSelector(initial_q_map=q_map)
-        base_pool = filter_heuristic_pool(profile, base_pool)
+        selector, base_pool = _preprocessing_selector(instance, base_pool, tuned)
+    elif tuned is not None:
+        selector = _tuned_selector(selector_name, tuned)
     else:
         selector = _make_selector(selector_name)
 
-    acceptance = _make_acceptance(
-        acceptance_name, time_limit, iteration_budget, selector_name, reheat, untuned_sa
-    )
+    # None: run_lahc picks lex + work scaling for DiscountedUCBSelector
+    reward_mode: str | None = "binary"
+    if selector_name == "ucb-lex":
+        reward_mode = "lex"
+    elif selector_name.startswith("ucb-discounted"):
+        reward_mode = None
+    if tuned is not None:
+        from src.acceptance import AutoSAAcceptance
+
+        acceptance: AcceptanceCriterion = AutoSAAcceptance(
+            t0_factor=tuned["t0"],
+            t_end=tuned["t_end"],
+            time_budget=time_limit,
+            iteration_budget=iteration_budget,
+            reheat="remaining",
+        )
+        idle_limit = int(tuned["idle"])
+        reward_mode = tuned["reward"]
+        perturbations = bool(tuned["perturb"])
+        # a module constant; one worker process runs one run at a time
+        lahc_module._BEST_BONUS = float(tuned["bonus"])
+    else:
+        acceptance = _make_acceptance(
+            acceptance_name,
+            time_limit,
+            iteration_budget,
+            selector_name,
+            reheat,
+            untuned_sa,
+            salex_p0_hard,
+            salex_p0_soft,
+        )
 
     llm_enabled = llm_variant != "none"
     llm_stats = GenerationStats() if llm_enabled else None
@@ -355,36 +482,121 @@ def _run_one(
 
     t0 = time.monotonic()
     try:
-        best, best_cost = run_lahc(
-            instance,
-            initial,
-            rng,
-            max_iterations=iteration_budget
-            if iteration_budget is not None
-            else MAX_ITERATIONS,
-            max_seconds=None if iteration_budget is not None else time_limit,
-            selector=selector,
-            acceptance=acceptance,
-            evaluation=evaluation,
-            on_progress=_on_progress,
-            progress_every=LOG_WINDOW_SIZE,
-            logger=logger,
-            idle_limit=idle_limit,
-            min_relative_improvement=MIN_RELATIVE_IMPROVEMENT,
-            select_perturbations=select_perturbations,
-            time_aware_reward=time_aware_reward,
-            # ucb-lex: UCB with the lexicographic reward (src.lahc.selector_reward)
-            reward_mode="lex" if selector_name == "ucb-lex" else "binary",
-            heuristics=base_pool,
-            perturbations=perturbations,
-            llm_enabled=llm_enabled,
-            llm_prompt_variant=llm_variant if llm_enabled else "a",
-            llm_trigger_multiplier=llm_trigger,
-            llm_stats=llm_stats,
-            llm_operators=llm_operators,
-            seed=seed,
-            stats=run_stats,
-        )
+        if selector_name == "llm-policy":
+            from src.llm.policy_induction import induce_policy
+            from src.selectors import LLMPolicySelector, UCBSelector
+            from src.trace_collector import TraceCollector
+
+            _WARM_FRAC = 0.15
+            if iteration_budget is not None:
+                _warm_iters = max(500, int(iteration_budget * _WARM_FRAC))
+                _main_iters = iteration_budget - _warm_iters
+                _warm_secs: float | None = None
+                _main_secs: float | None = None
+            else:
+                _warm_iters = MAX_ITERATIONS
+                _main_iters = MAX_ITERATIONS
+                _warm_secs = time_limit * _WARM_FRAC
+                _main_secs = time_limit * (1.0 - _WARM_FRAC)
+
+            _trace = TraceCollector()
+            _warm_acc = _make_acceptance(
+                acceptance_name,
+                _warm_secs or time_limit,
+                _warm_iters if iteration_budget is not None else None,
+                "ucb",
+                reheat,
+                untuned_sa,
+                salex_p0_hard,
+                salex_p0_soft,
+            )
+            _warm_best, _ = run_lahc(
+                instance,
+                initial,
+                rng,
+                max_iterations=_warm_iters,
+                max_seconds=_warm_secs,
+                selector=UCBSelector(),
+                acceptance=_warm_acc,
+                evaluation=evaluation,
+                idle_limit=idle_limit,
+                heuristics=base_pool,
+                perturbations=perturbations,
+                select_perturbations=select_perturbations,
+                time_aware_reward=time_aware_reward,
+                reward_mode="binary",
+                trace_collector=_trace,
+                on_progress=_on_progress,
+                progress_every=LOG_WINDOW_SIZE,
+                min_relative_improvement=MIN_RELATIVE_IMPROVEMENT,
+                seed=seed,
+            )
+            _positive = _trace.positive_examples()
+            _rules = induce_policy(_positive, [h.id for h in base_pool], rng)
+            _policy_sel = LLMPolicySelector(rules=_rules, fallback=UCBSelector())
+            acceptance = _make_acceptance(
+                acceptance_name,
+                _main_secs or time_limit,
+                _main_iters if iteration_budget is not None else None,
+                "ucb",
+                reheat,
+                untuned_sa,
+                salex_p0_hard,
+                salex_p0_soft,
+            )
+            best, best_cost = run_lahc(
+                instance,
+                _warm_best,
+                rng,
+                max_iterations=_main_iters,
+                max_seconds=_main_secs,
+                selector=_policy_sel,
+                acceptance=acceptance,
+                evaluation=evaluation,
+                idle_limit=idle_limit,
+                heuristics=base_pool,
+                perturbations=perturbations,
+                select_perturbations=select_perturbations,
+                time_aware_reward=time_aware_reward,
+                reward_mode="binary",
+                logger=logger,
+                on_progress=_on_progress,
+                progress_every=LOG_WINDOW_SIZE,
+                min_relative_improvement=MIN_RELATIVE_IMPROVEMENT,
+                seed=seed,
+                stats=run_stats,
+            )
+        else:
+            best, best_cost = run_lahc(
+                instance,
+                initial,
+                rng,
+                max_iterations=iteration_budget
+                if iteration_budget is not None
+                else MAX_ITERATIONS,
+                max_seconds=None if iteration_budget is not None else time_limit,
+                selector=selector,
+                acceptance=acceptance,
+                evaluation=evaluation,
+                on_progress=_on_progress,
+                progress_every=LOG_WINDOW_SIZE,
+                logger=logger,
+                idle_limit=idle_limit,
+                min_relative_improvement=MIN_RELATIVE_IMPROVEMENT,
+                select_perturbations=select_perturbations,
+                time_aware_reward=time_aware_reward,
+                # ucb-lex: UCB with the lexicographic reward (src.lahc.selector_reward)
+                reward_mode=reward_mode,
+                heuristics=base_pool,
+                perturbations=perturbations,
+                llm_enabled=llm_enabled,
+                llm_prompt_variant=llm_variant if llm_enabled else "a",
+                llm_trigger_multiplier=llm_trigger,
+                llm_stats=llm_stats,
+                llm_operators=llm_operators,
+                seed=seed,
+                stats=run_stats,
+            )
     finally:
         if logger is not None:
             logger.flush()
@@ -398,10 +610,29 @@ def _run_one(
     else:
         inf1, obj1 = evaluate_cost_components(instance, best)
 
+    if save_xml_dir is not None and inf1 == 0:
+        from src.model import SolutionGroup
+        from src.xml_writer import (
+            extract_instance_archive,
+            render_archive_with_solution_groups,
+        )
+
+        xml_dir = _Path(save_xml_dir)
+        xml_dir.mkdir(parents=True, exist_ok=True)
+        xml_name = f"{instance_id}_{selector_name}_{acceptance_name}_seed{seed:02d}_obj{obj1}.xml"
+        archive_text = DEFAULT_ARCHIVE.read_text(encoding="utf-8-sig")
+        single_xml = extract_instance_archive(archive_text, instance_id)
+        group = SolutionGroup(id=f"{selector_name}_{instance_id}_seed{seed}", solutions=[best])
+        (xml_dir / xml_name).write_text(
+            render_archive_with_solution_groups(single_xml, [group]),
+            encoding="utf-8",
+        )
+
     llm_calls = llm_stats.total_calls if llm_stats else 0
     llm_candidates_gen = llm_stats.candidates_generated if llm_stats else 0
     llm_accepted = llm_stats.accepted if llm_stats else 0
     llm_failed_at_step = llm_stats.failed_at_step() if llm_stats else [0, 0, 0, 0]
+    llm_call_failures = llm_stats.llm_call_failures if llm_stats else 0
 
     if logger is not None and log_path is not None:
         if evaluation == "numba":
@@ -441,6 +672,13 @@ def _run_one(
                         "llm_failed_step2": llm_failed_at_step[1],
                         "llm_failed_step3": llm_failed_at_step[2],
                         "llm_failed_step4": llm_failed_at_step[3],
+                        "llm_call_failures": llm_call_failures,
+                        "llm_runtime_errors": run_stats.llm_runtime_errors,
+                        "llm_dropped": run_stats.llm_heuristics_dropped,
+                        "llm_op_calls": run_stats.llm_op_calls,
+                        "llm_op_improved": run_stats.llm_op_improved,
+                        "llm_op_failures": run_stats.llm_op_failures,
+                        "tuned": tuned,
                         "infeasibility_before": inf0,
                         "objective_before": obj0,
                         "infeasibility_after": inf1,
@@ -475,6 +713,12 @@ def _run_one(
         llm_accepted=llm_accepted,
         llm_s=round(run_stats.llm_s, 1),
         llm_op=llm_op,
+        llm_call_failures=llm_call_failures,
+        llm_runtime_errors=run_stats.llm_runtime_errors,
+        llm_dropped=run_stats.llm_heuristics_dropped,
+        llm_op_calls=run_stats.llm_op_calls,
+        llm_op_improved=run_stats.llm_op_improved,
+        llm_op_failures=run_stats.llm_op_failures,
     )
 
 
@@ -556,6 +800,39 @@ def _pending_jobs(
     return [job for job in jobs if job not in done_runs]
 
 
+def _resolve_tuned(args: argparse.Namespace) -> Path | None:
+    """The tuning result to use: an explicit --tuned file, nothing for
+    --tuned none, else DEFAULT_TUNED_CONFIG when it fits the run.
+
+    The default is skipped (with a note) when the run asks for something the
+    tuned configuration would override: an older preset, an acceptance other
+    than plain SA, a selector the file does not cover (ablation variants such
+    as ucb-c=0.1) or a hand-set idle limit, reheat, SA T0 or perturbations."""
+    if args.tuned is not None:
+        return None if args.tuned.lower() == "none" else Path(args.tuned)
+    reasons = []
+    if args.preset != "domyslny":
+        reasons.append(f"--preset {args.preset}")
+    if args.acceptance != ["sa"]:
+        reasons.append(f"--acceptance {' '.join(args.acceptance)}")
+    if args.idle_limit != STAGNATION_LIMIT and args.preset == "domyslny":
+        reasons.append("--idle-limit")
+    if args.reheat != "remaining" or args.untuned_sa or args.perturbations:
+        reasons.append("--reheat/--untuned-sa/--perturbations")
+    if not reasons:
+        covered = json.loads(DEFAULT_TUNED_CONFIG.read_text(encoding="utf-8"))
+        missing = [s for s in args.selectors if s not in covered]
+        if missing:
+            reasons.append(f"selektory spoza pliku: {' '.join(missing)}")
+    if reasons:
+        print(
+            "Bez konfiguracji ze strojenia (" + "; ".join(reasons) + "): "
+            "parametry z flag experiments.py"
+        )
+        return None
+    return DEFAULT_TUNED_CONFIG
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         description="Experiment: selector + acceptance comparison on XHSTT."
@@ -566,7 +843,55 @@ def main() -> None:
         "--acceptance",
         nargs="+",
         default=DEFAULT_ACCEPTANCE,
-        help="Acceptance criteria: sa lahc (default: sa; lahc is historical)",
+        help=(
+            "Acceptance criteria: sa lahc sa-lex (default: sa; sa-lex = two-mode "
+            "lexicographic SA of PR #92; lahc is historical)"
+        ),
+    )
+    parser.add_argument(
+        "--sa-lex-p0-hard",
+        type=float,
+        default=None,
+        dest="salex_p0_hard",
+        help=(
+            "Nadpisuje p0_hard w LexicographicSAAcceptance (sa-lex). "
+            "Domyślnie None = wartość z klasy (0.25). "
+            "Użyj np. 0.40 dla instancji z bardzo wysoką gęstością kolizji."
+        ),
+    )
+    parser.add_argument(
+        "--sa-lex-p0-soft",
+        type=float,
+        default=None,
+        dest="salex_p0_soft",
+        help=(
+            "Nadpisuje p0_soft w LexicographicSAAcceptance (sa-lex). "
+            "Domyślnie None = wartość z klasy (0.30). "
+            "Użyj np. 0.50 dla instancji zdominowanych przez koszt miękki."
+        ),
+    )
+    parser.add_argument(
+        "--save-xml",
+        type=str,
+        default=None,
+        dest="save_xml",
+        metavar="DIR",
+        help=(
+            "Katalog do zapisu rozwiązań XML. Zapisuje tylko wykonalne (inf=0). "
+            "Nazwa pliku: <instance>_<selector>_<acceptance>_seed<N>_obj<M>.xml"
+        ),
+    )
+    parser.add_argument(
+        "--initial-xml",
+        type=str,
+        default=None,
+        dest="initial_xml",
+        metavar="FILE",
+        help=(
+            "Załaduj rozwiązanie startowe z pliku XML (XHSTT) zamiast budować od zera. "
+            "Wszystkie seedy zaczynają od tego samego rozwiązania. "
+            "Użyj np. z najlepszym wykonalnym wynikiem żeby budżet szedł wyłącznie na soft."
+        ),
     )
     parser.add_argument("--seeds", nargs="+", type=int, default=DEFAULT_SEEDS)
     parser.add_argument(
@@ -718,14 +1043,55 @@ def main() -> None:
             "all=all three in sequence (default: none)"
         ),
     )
+    parser.add_argument(
+        "--tuned",
+        default=None,
+        metavar="JSON|none",
+        help=(
+            "parametry selektorów, SA (T0, t_end), idle, nagrody i premii z wyniku "
+            f"strojenia; domyślnie {DEFAULT_TUNED_CONFIG.relative_to(Path(__file__).parent)} "
+            "(najlepsze ze strojenia), o ile selektory są w pliku, akceptacja to sa "
+            "i nie podano --preset, --idle-limit, --reheat, --untuned-sa ani "
+            "--perturbations; 'none' wyłącza"
+        ),
+    )
+    parser.add_argument(
+        "--llm-dir",
+        type=Path,
+        default=None,
+        help=(
+            "katalog na kod heurystyk LLM, pliki replay i cache odpowiedzi tego "
+            "eksperymentu (domyślnie <output bez .csv>_llm); dzięki niemu nowy "
+            "eksperyment nie odtwarza heurystyk ze starego"
+        ),
+    )
     args = parser.parse_args()
     _apply_preset(args)
+
+    tuned_path = _resolve_tuned(args)
+    tuned_configs: dict[str, dict[str, Any]] = {}
+    if tuned_path is not None:
+        args.tuned = tuned_path
+        tuned_configs = json.loads(tuned_path.read_text(encoding="utf-8"))
+        missing = [s for s in args.selectors if s not in tuned_configs]
+        if missing:
+            sys.exit(f"--tuned: brak konfiguracji dla selektorów {missing} w {args.tuned}")
+        if args.acceptance != ["sa"]:
+            sys.exit("--tuned ustala kryterium akceptacji (SA); nie podawaj --acceptance")
+        print(f"Konfiguracja ze strojenia: {args.tuned}")
+        for s in args.selectors:
+            print(f"  {s}: {tuned_configs[s]}")
 
     llm_variants: list[str] = args.llm_variants
     has_llm = any(v != "none" for v in llm_variants)
 
     if has_llm:
         _lfs_pull(verbose=True)
+        llm_dir = args.llm_dir or args.output.with_name(args.output.stem + "_llm")
+        llm_dir.mkdir(parents=True, exist_ok=True)
+        # inherited by the worker processes; read by src.llm.pool/replay/client
+        os.environ["LLM_DATA_DIR"] = str(llm_dir.resolve())
+        print(f"Pliki LLM (kod, replay, cache): {llm_dir}")
     if (
         has_llm
         and args.workers > 1
@@ -816,6 +1182,11 @@ def main() -> None:
                     args.reheat,
                     args.untuned_sa,
                     llm_op,
+                    tuned_configs.get(sel),
+                    args.salex_p0_hard,
+                    args.salex_p0_soft,
+                    args.save_xml,
+                    args.initial_xml,
                     args.evaluation,
                 ): (inst, sel, acc, seed, llm, llm_op)
                 for inst, sel, acc, seed, llm, llm_op in jobs
