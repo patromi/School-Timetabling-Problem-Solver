@@ -33,12 +33,15 @@ from collections import defaultdict
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from dataclasses import dataclass, fields
 from pathlib import Path
+from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 import experiments as exp  # noqa: E402
+import src.lahc as lahc_module  # noqa: E402
+from src.acceptance import AcceptanceCriterion, AutoSAAcceptance  # noqa: E402
 from src.construct import build_greedy, build_initial  # noqa: E402
 from src.cost import cost_by_constraint_type  # noqa: E402
 from src.evaluator_ref import evaluate_cost_components  # noqa: E402
@@ -113,6 +116,7 @@ class BenchConfig:
     construct: str
     log_dir: Path | None
     soln_dir: Path | None
+    tuned_config: dict[str, dict[str, Any]] | None = None
 
 
 def parse_internal_solver(solver_name: str) -> tuple[str, str] | None:
@@ -220,24 +224,79 @@ def _log_path_for(
     return log_dir / f"{instance_id}_{safe_solver}_seed{seed:02d}.jsonl"
 
 
-def _build_internal_selector(
-    selector_name: str, instance: object
-) -> tuple[object, list[object]]:
-    base_pool: list[object] = list(MANUAL_HEURISTICS)
-    if selector_name == "ucb-preprocessing":
-        from src.preprocessing import (
-            analyze_instance,
-            filter_heuristic_pool,
-            get_initial_q_map,
-        )
-        from src.selectors import UCBSelector
+def _load_tuned_config(tuned_arg: str | None) -> dict[str, dict[str, Any]] | None:
+    """Load F-race tuned parameters (default configs/tuned.json; 'none' disables)."""
+    if tuned_arg is not None:
+        if tuned_arg.lower() == "none":
+            return None
+        path = Path(tuned_arg)
+    else:
+        path = exp.DEFAULT_TUNED_CONFIG
+        if not path.is_file():
+            return None
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    return {k: v for k, v in raw.items() if isinstance(v, dict)}
 
-        profile = analyze_instance(instance)  # type: ignore[arg-type]
-        q_map = get_initial_q_map(profile)
-        return UCBSelector(initial_q_map=q_map), list(
-            filter_heuristic_pool(profile, base_pool)  # type: ignore[arg-type]
+
+def _resolve_internal_config(
+    selector_name: str,
+    acceptance_name: str,
+    time_limit: float,
+    instance: object,
+    tuned_config: dict[str, dict[str, Any]] | None,
+) -> tuple[Any, list[Any], AcceptanceCriterion, int, str | None, bool, float]:
+    """Build selector, pool, acceptance, and LAHC params matching experiments.py."""
+    base_pool: list[Any] = list(MANUAL_HEURISTICS)
+    tuned_entry = (
+        tuned_config.get(selector_name)
+        if tuned_config is not None and acceptance_name == "sa"
+        else None
+    )
+
+    if selector_name == "ucb-preprocessing":
+        selector, pool = exp._preprocessing_selector(instance, base_pool, tuned_entry)
+    elif tuned_entry is not None:
+        selector = exp._tuned_selector(selector_name, tuned_entry)
+        pool = base_pool
+    else:
+        selector = exp._make_selector(selector_name)
+        pool = base_pool
+
+    if tuned_entry is not None:
+        acceptance: AcceptanceCriterion = AutoSAAcceptance(
+            t0_factor=tuned_entry["t0"],
+            t_end=tuned_entry["t_end"],
+            time_budget=time_limit,
+            iteration_budget=None,
+            reheat="remaining",
         )
-    return exp._make_selector(selector_name), base_pool
+        idle_limit = int(tuned_entry["idle"])
+        reward_mode: str | None = str(tuned_entry["reward"])
+        perturbations = bool(tuned_entry["perturb"])
+        best_bonus = float(tuned_entry["bonus"])
+    else:
+        acceptance = exp._make_acceptance(
+            acceptance_name, time_limit, None, selector_name
+        )
+        idle_limit = exp.STAGNATION_LIMIT
+        if selector_name.startswith("ucb-discounted"):
+            reward_mode = None
+        elif selector_name == "ucb-lex":
+            reward_mode = "lex"
+        else:
+            reward_mode = "binary"
+        perturbations = False
+        best_bonus = 0.1
+
+    return (
+        selector,
+        pool,
+        acceptance,
+        idle_limit,
+        reward_mode,
+        perturbations,
+        best_bonus,
+    )
 
 
 def _append_internal_log_summary(
@@ -322,9 +381,16 @@ def run_internal_job(
         else build_initial(instance, rng)
     )
     inf0, obj0 = evaluate_cost_components(instance, initial)
-    selector, pool = _build_internal_selector(selector_name, instance)
-    acceptance = exp._make_acceptance(
-        acceptance_name, cfg.time_limit, None, selector_name
+    (
+        selector,
+        pool,
+        acceptance,
+        idle_limit,
+        reward_mode,
+        perturbations,
+        best_bonus,
+    ) = _resolve_internal_config(
+        selector_name, acceptance_name, cfg.time_limit, instance, cfg.tuned_config
     )
 
     iters_done = [0]
@@ -338,6 +404,8 @@ def run_internal_job(
     logger = (
         SolveLogger(log_file, window_size=exp.LOG_WINDOW_SIZE) if log_file else None
     )
+    prev_bonus = lahc_module._BEST_BONUS
+    lahc_module._BEST_BONUS = best_bonus
     t0 = time.monotonic()
     try:
         best, _ = run_lahc(
@@ -346,21 +414,22 @@ def run_internal_job(
             rng,
             max_iterations=exp.MAX_ITERATIONS,
             max_seconds=cfg.time_limit,
-            selector=selector,  # type: ignore[arg-type]
+            selector=selector,
             acceptance=acceptance,
             evaluation="incremental",
             on_progress=_on_progress,
             progress_every=exp.LOG_WINDOW_SIZE,
             logger=logger,
-            idle_limit=exp.STAGNATION_LIMIT,
+            idle_limit=idle_limit,
             min_relative_improvement=exp.MIN_RELATIVE_IMPROVEMENT,
-            reward_mode="lex" if selector_name == "ucb-lex" else "binary",
-            heuristics=pool,  # type: ignore[arg-type]
-            perturbations=False,
+            reward_mode=reward_mode,
+            heuristics=pool,
+            perturbations=perturbations,
             seed=seed,
             stats=run_stats,
         )
     finally:
+        lahc_module._BEST_BONUS = prev_bonus
         if logger is not None:
             logger.flush()
         if log_file is not None:
@@ -687,6 +756,11 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--khe-bin", type=Path, default=DEFAULT_KHE_BIN)
     parser.add_argument("--goal-bin", type=Path, default=DEFAULT_GOAL_BIN)
     parser.add_argument("--construct", choices=["greedy", "naive"], default="greedy")
+    parser.add_argument(
+        "--tuned",
+        default=None,
+        help="JSON ze strojenia (domyslnie configs/tuned.json dla SA; 'none' wylacza)",
+    )
     parser.add_argument("--resume", action="store_true")
     return parser.parse_args()
 
@@ -705,6 +779,7 @@ def main() -> None:
         construct=args.construct,
         log_dir=log_dir,
         soln_dir=args.soln_dir,
+        tuned_config=_load_tuned_config(args.tuned),
     )
     _validate_solver_setup(args.solvers, cfg)
 

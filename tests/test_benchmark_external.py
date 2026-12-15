@@ -97,6 +97,31 @@ def test_parse_internal_solver_and_commands(tmp_path: Path) -> None:
     assert goal_cmd[-2:] == ["13", "7"]
 
 
+def test_resolve_internal_config_uses_tuned_and_pr92() -> None:
+    tuned = be._load_tuned_config(None)
+    assert tuned is not None and "ucb" in tuned
+
+    sel, _pool, acc, idle, reward, perturb, bonus = be._resolve_internal_config(
+        "ucb", "sa", 10.0, object(), tuned
+    )
+    assert sel.c == pytest.approx(tuned["ucb"]["c"])
+    assert sel.alpha == pytest.approx(tuned["ucb"]["alpha"])
+    assert acc._t0_factor == pytest.approx(tuned["ucb"]["t0"])
+    assert acc._t_end == pytest.approx(tuned["ucb"]["t_end"])
+    assert idle == int(tuned["ucb"]["idle"])
+    assert reward == tuned["ucb"]["reward"]
+    assert perturb is bool(tuned["ucb"]["perturb"])
+    assert bonus == pytest.approx(tuned["ucb"]["bonus"])
+
+    sel_d, _pool_d, acc_d, _idle_d, reward_d, _perturb_d, _bonus_d = (
+        be._resolve_internal_config("ucb-discounted", "sa-lex", 10.0, object(), tuned)
+    )
+    assert type(sel_d).__name__ == "DiscountedUCBSelector"
+    assert type(acc_d).__name__ == "LexicographicSAAcceptance"
+    assert reward_d is None
+    assert be._load_tuned_config("none") is None
+
+
 def test_splice_solution_group_validation() -> None:
     spliced = be.splice_solution_group(
         SAMPLE_ARCHIVE,

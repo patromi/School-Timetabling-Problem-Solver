@@ -43,6 +43,8 @@ DEFAULT_OUT_DIR = REPO_ROOT / "data" / "results" / "report_external"
 
 SOLVER_PRIORITY = [
     "ours-ucb",
+    "ours-ucb-discounted@sa-lex",
+    "ours-ucb-discounted",
     "ours-ucb-lex",
     "ours-ucb-preproc",
     "ours-epsilon-greedy",
@@ -60,7 +62,9 @@ BASELINE_ORDER = [
 ]
 SOLVER_COLORS = {
     "ours-ucb": "#1baf7a",
-    "ours-ucb-lex": "#008300",
+    "ours-ucb-discounted@sa-lex": "#008300",
+    "ours-ucb-discounted": "#1f9e89",
+    "ours-ucb-lex": "#2e8b57",
     "ours-ucb-preproc": "#6250d6",
     "ours-epsilon-greedy": "#eb6834",
     "ours-random": "#2a78d6",
