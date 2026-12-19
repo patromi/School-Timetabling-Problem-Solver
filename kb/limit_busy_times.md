@@ -37,16 +37,21 @@ groups is far more effective.
 
 ## Useful data available in `instance` and `solution`
 ```python
-# Map time_id -> list of group_ids it belongs to
-time_to_groups = {t.id: t.group_refs for t in instance.times}
+# The constraint's time groups and limits (params values are strings)
+groups = [tg["reference"] for tg in constraint.params["TimeGroups"]]
+lo = int(constraint.params.get("Minimum", 0))
+hi = int(constraint.params.get("Maximum", 10**9))
+slot_groups = [set(t.group_refs) for t in instance.times]  # slot index -> group ids
 
-# Events assigned to a resource
+# Busy slots of a resource per time group (all resources of each event)
+from collections import Counter
+busy = Counter()
 for se in solution.events:
-    for er in se.resources:
-        if er.resource_ref == target_resource_id:
-            # se.time_ref is the assigned start slot
-            ...
+    if target_resource_id in event_resource_ids(instance, se):
+        for slot in time_slots(instance, se):
+            for g in slot_groups[slot] & set(groups):
+                busy[g] += 1
 
-# Valid start times for an event of given duration
-slots = valid_start_time_ids(instance, duration)  # already in globals
+# Valid start times for an event of given duration (already available)
+starts = valid_start_time_ids(instance, se.duration)
 ```

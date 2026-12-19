@@ -384,3 +384,113 @@ def test_parses_solution_groups_with_split_events():
 
 def test_parse_solution_groups_returns_empty_list_when_absent():
     assert parse_solution_groups(_MINIMAL_ARCHIVE_NO_SOLUTIONS) == []
+
+
+# XHSTT allows an Event to name whole ResourceGroups instead of single
+# Resources: every member of each group is then preassigned to the event,
+# without a role. The Greek (GR-*) and two Dutch (NL-KP-03/05) instances
+# attach school classes to their lessons this way, so dropping the element
+# silently removes every class from every lesson (issue #90).
+EVENT_RESOURCE_GROUPS_ARCHIVE = """<HighSchoolTimetableArchive>
+  <Instances>
+    <Instance Id="I1">
+      <MetaData><Name>Test</Name></MetaData>
+      <Times><TimeGroups></TimeGroups><Time Id="T1"><Name>T1</Name></Time></Times>
+      <Resources>
+        <ResourceTypes>
+          <ResourceType Id="Teacher"><Name>Teacher</Name></ResourceType>
+          <ResourceType Id="Class"><Name>Class</Name></ResourceType>
+        </ResourceTypes>
+        <ResourceGroups>
+          <ResourceGroup Id="A"><Name>A</Name><ResourceType Reference="Class"/></ResourceGroup>
+          <ResourceGroup Id="B"><Name>B</Name><ResourceType Reference="Class"/></ResourceGroup>
+        </ResourceGroups>
+        <Resource Id="Teach1"><Name>Teach1</Name><ResourceType Reference="Teacher"/><ResourceGroups></ResourceGroups></Resource>
+        <Resource Id="C1"><Name>C1</Name><ResourceType Reference="Class"/>
+          <ResourceGroups><ResourceGroup Reference="A"/></ResourceGroups></Resource>
+        <Resource Id="C2"><Name>C2</Name><ResourceType Reference="Class"/>
+          <ResourceGroups><ResourceGroup Reference="A"/><ResourceGroup Reference="B"/></ResourceGroups></Resource>
+      </Resources>
+      <Events>
+        <EventGroups></EventGroups>
+        <Event Id="E1">
+          <Name>E1</Name>
+          <Duration>1</Duration>
+          <Resources>
+            <Resource Reference="Teach1"><Role>Teacher</Role></Resource>
+            <Resource Reference="C2"><Role>Class</Role></Resource>
+          </Resources>
+          <ResourceGroups><ResourceGroup Reference="A"/><ResourceGroup Reference="B"/></ResourceGroups>
+        </Event>
+        <Event Id="E2">
+          <Name>E2</Name>
+          <Duration>1</Duration>
+          <ResourceGroups><ResourceGroup Reference="B"/></ResourceGroups>
+        </Event>
+      </Events>
+      <Constraints>
+        <AvoidClashesConstraint Id="AC">
+          <Name>AC</Name><Required>true</Required><Weight>1</Weight><CostFunction>Linear</CostFunction>
+          <AppliesTo><Resources><Resource Reference="C2"/></Resources></AppliesTo>
+        </AvoidClashesConstraint>
+      </Constraints>
+    </Instance>
+  </Instances>
+</HighSchoolTimetableArchive>"""
+
+
+def test_event_resource_groups_expand_to_preassigned_resources() -> None:
+    instance = parse_archive(EVENT_RESOURCE_GROUPS_ARCHIVE)[0]
+    e1, e2 = instance.events
+
+    # Explicit resources keep their roles and order; group members follow,
+    # without a role, each resource at most once (C2 is both explicit and a
+    # member of A and B).
+    assert [(r.role, r.resource_ref) for r in e1.resources] == [
+        ("Teacher", "Teach1"),
+        ("Class", "C2"),
+        ("", "C1"),
+    ]
+    assert [(r.role, r.resource_ref) for r in e2.resources] == [("", "C2")]
+
+
+def test_event_resource_groups_count_towards_resource_clashes() -> None:
+    from src.evaluator_ref import evaluate_cost_components
+    from src.model import Solution, SolutionEvent
+
+    instance = parse_archive(EVENT_RESOURCE_GROUPS_ARCHIVE)[0]
+    # Both events at the same time: class C2 attends both (E1 explicitly,
+    # E2 only through group B), so this is exactly one clash.
+    solution = Solution(
+        instance_ref="I1",
+        events=[
+            SolutionEvent(event_ref="E1", duration=1, time_ref="T1"),
+            SolutionEvent(event_ref="E2", duration=1, time_ref="T1"),
+        ],
+    )
+    assert evaluate_cost_components(instance, solution) == (1, 0)
+
+
+def test_real_archive_event_resource_groups_are_expanded() -> None:
+    archive = Path(__file__).parent.parent / "data" / "xhstt2014" / "XHSTT-2014.xml"
+    instances = {i.id: i for i in parse_archive(archive.read_text(encoding="utf-8"))}
+
+    # Counted straight from the XML: preassigned resource slots per instance
+    # after expanding <Event><ResourceGroups> (explicit <Resource> entries
+    # with a Reference plus distinct group members not already listed).
+    # The first five use the element; the last two do not and must keep
+    # exactly their explicit <Resource> slots.
+    expected_slots = {
+        "GR-H1-97": 2308,
+        "GR-P3-10": 1574,
+        "GR-PA-08": 682,
+        "NL-KP-03": 14468,
+        "NL-KP-05": 16700,
+        "BR-SA-00": 126,
+        "ZA-WD-09": 541,
+    }
+    actual = {
+        iid: sum(len(e.resources) for e in instances[iid].events)
+        for iid in expected_slots
+    }
+    assert actual == expected_slots

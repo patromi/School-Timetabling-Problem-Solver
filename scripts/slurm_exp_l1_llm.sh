@@ -9,7 +9,15 @@
 # czasu dotyczy samego przeszukiwania: czas generatora LLM (zapytania +
 # walidacja kodu) nie wlicza się do niego i ląduje osobno w kolumnie llm_s.
 #
-# Łączy się z serwerem vLLM uruchomionym przez slurm_vllm_hgx2.sh na hgx2.
+# Łączy się z serwerem vLLM na hgx2: domyślnie DeepSeek-R1 ze
+# slurm_vllm_r1.sh (--served-model-name deepseek-r1); inny model przez
+# VLLM_MODEL=... (serwer slurm_vllm_hgx2.sh).
+#
+# Konfiguracja solvera pochodzi ze strojenia (EXP_TUNED, domyślnie
+# configs/tuned.json; EXP_TUNED= wyłącza). Kod
+# heurystyk, replay i cache odpowiedzi LLM idą do <CSV bez .csv>_llm/, więc
+# nowy eksperyment nie odtwarza heurystyk ze starego; --resume tego samego
+# CSV korzysta z tego samego katalogu.
 #
 # Użycie przez koordynator (zalecane):
 #   bash scripts/submit_llm_experiments.sh -A <KONTO>
@@ -17,12 +25,10 @@
 #   sbatch -A <KONTO> scripts/slurm_exp_l1_llm.sh
 
 #SBATCH -J exp_l1_llm
-# węzły obl1/obl2 (CPU) są w partycji obl -- nie hgx, jak podaje instrukcja
+# domyślna partycja obl; nadpisz z CLI: sbatch -p pmem ... scripts/slurm_exp_l1_llm.sh
 #SBATCH -p obl
-#SBATCH -w obl1
 #SBATCH --exclusive
-#SBATCH --cpus-per-task 128
-#SBATCH --mem 256G
+#SBATCH --mem 0
 #SBATCH -t 03:00:00
 #SBATCH -o slurm_exp_l1_%j.out
 #SBATCH -e slurm_exp_l1_%j.err
@@ -38,7 +44,13 @@ RESULTS_CSV="$PROJ/data/results/${EXP_OUTPUT_NAME:-exp_l1}.csv"
 
 VLLM_HOST="${VLLM_HOST:-hgx2}"
 VLLM_PORT="${VLLM_PORT:-8000}"
-VLLM_MODEL="${VLLM_MODEL:-Qwen/Qwen2.5-Coder-32B-Instruct}"
+VLLM_MODEL="${VLLM_MODEL:-deepseek-r1}"
+# R1 rozumuje tysiące tokenów przed odpowiedzią: przy 1024 ucinało odpowiedź
+# przed kodem; pod obciążeniem z wielu przebiegów odpowiedź trwa minuty
+LLM_MAX_TOKENS="${LLM_MAX_TOKENS:-16384}"
+LLM_HTTP_TIMEOUT="${LLM_HTTP_TIMEOUT:-1200}"
+# parametry selektora, SA, idle, nagrody z F-race (runda 4); puste = bez
+TUNED="${EXP_TUNED-configs/tuned.json}"
 
 # 10 instancji w zakresie pracy (zasoby przypisane z góry), od małych do
 # dużych; zob. analiza instancji w opisie issue #46.
@@ -52,7 +64,7 @@ ITERATIONS="${EXP_ITERATIONS:-}"
 LLM_TRIGGER="${LLM_TRIGGER:-3}"
 LLM_VARIANTS="${EXP_LLM_VARIANTS:-none a}"
 # ile sekund czekać na /health; duży model (R1) ładuje się kilkadziesiąt minut
-VLLM_WAIT_S="${VLLM_WAIT_S:-1800}"
+VLLM_WAIT_S="${VLLM_WAIT_S:-7200}"
 # 96 ze 128 rdzeni: reszta zostaje dla podprocesów sandboxa i walidacji
 WORKERS="${EXP_WORKERS:-96}"
 
@@ -74,8 +86,19 @@ fi
 echo "workers   : $WORKERS"
 echo "llm-trigger: ${LLM_TRIGGER}x"
 echo "warianty  : $LLM_VARIANTS"
-echo "max_tokens: ${LLM_MAX_TOKENS:-1024}  timeout HTTP: ${LLM_HTTP_TIMEOUT:-300}s"
+echo "max_tokens: ${LLM_MAX_TOKENS}  timeout HTTP: ${LLM_HTTP_TIMEOUT}s"
+echo "tuned     : ${TUNED:-(wyłączone, parametry z flag experiments.py)}"
 echo ""
+
+TUNED_ARGS=(--tuned none)
+if [[ -n "$TUNED" ]]; then
+    [[ "$TUNED" = /* ]] || TUNED="$PROJ/$TUNED"
+    if [[ ! -f "$TUNED" ]]; then
+        echo "BŁĄD: brak pliku konfiguracji ze strojenia: $TUNED" >&2
+        exit 1
+    fi
+    TUNED_ARGS=(--tuned "$TUNED")
+fi
 
 mkdir -p "$LOG_DIR" "$PROJ/data/results"
 
@@ -106,6 +129,7 @@ export LLM_BACKEND="openai"
 export OPENAI_BASE_URL="http://${VLLM_HOST}:${VLLM_PORT}/v1"
 export OPENAI_MODEL="$VLLM_MODEL"
 export OPENAI_API_KEY="EMPTY"
+export LLM_MAX_TOKENS LLM_HTTP_TIMEOUT
 
 cd "$PROJ"
 
@@ -126,6 +150,7 @@ run() {
         --log-dir "$logs" \
         --output "$csv" \
         --resume \
+        ${TUNED_ARGS[@]+"${TUNED_ARGS[@]}"} \
         "$@"
     echo "────── $(basename "$csv") — koniec $(date +%H:%M) ──────"
 }

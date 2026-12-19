@@ -1,0 +1,59 @@
+{
+  "_opis": "Najlepsze parametry ze strojenia (scripts/tune_selector.py, runda 4: F-race, wynik data/results/tuning_v4/best_config.json, test4 6-7.12.2026). Domyślna konfiguracja experiments.py; --tuned none ją wyłącza.",
+  "random": {
+    "selector": "random",
+    "t0": 0.00276,
+    "idle": 6000,
+    "c": 0.02,
+    "alpha": 0.02,
+    "bonus": 0.1,
+    "states": 6,
+    "perturb": false,
+    "reward": "binary",
+    "epsilon": 0.1,
+    "eps_alpha": 0.05,
+    "t_end": 0.01
+  },
+  "epsilon-greedy": {
+    "selector": "epsilon-greedy",
+    "t0": 0.0115,
+    "idle": 6000,
+    "c": 0.02,
+    "alpha": 0.02,
+    "bonus": 0.1,
+    "states": 6,
+    "perturb": false,
+    "reward": "binary",
+    "epsilon": 0.5,
+    "eps_alpha": 0.024,
+    "t_end": 0.0407
+  },
+  "ucb": {
+    "selector": "ucb",
+    "t0": 0.00933,
+    "idle": 8596,
+    "c": 0.00148,
+    "alpha": 0.00157,
+    "bonus": 0.791,
+    "states": 6,
+    "perturb": false,
+    "reward": "lex",
+    "epsilon": 0.1,
+    "eps_alpha": 0.05,
+    "t_end": 0.0101
+  },
+  "ucb-preprocessing": {
+    "selector": "ucb-preprocessing",
+    "t0": 0.00933,
+    "idle": 8596,
+    "c": 0.00148,
+    "alpha": 0.00157,
+    "bonus": 0.791,
+    "states": 6,
+    "perturb": false,
+    "reward": "lex",
+    "epsilon": 0.1,
+    "eps_alpha": 0.05,
+    "t_end": 0.0101
+  }
+}

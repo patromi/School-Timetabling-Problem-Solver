@@ -29,10 +29,17 @@ import os
 import time
 from dataclasses import dataclass
 from pathlib import Path
-
-import httpx
+from typing import Any
 
 from src.llm.filelock import append_line
+
+httpx: Any
+try:
+    import httpx as _httpx_mod
+
+    httpx = _httpx_mod
+except ImportError:  # pragma: no cover
+    httpx = None
 
 LLM_BACKEND: str = os.environ.get("LLM_BACKEND", "ollama")
 
@@ -49,14 +56,23 @@ OPENAI_API_KEY: str = os.environ.get("OPENAI_API_KEY", "EMPTY")
 DEFAULT_MODEL: str = OPENAI_MODEL if LLM_BACKEND == "openai" else OLLAMA_MODEL
 
 _CACHE_FILE = Path("generated/llm_cache.jsonl")
+
+
+def _cache_file() -> Path:
+    """$LLM_DATA_DIR/llm_cache.jsonl when set (one per experiment, see
+    src.llm.pool), else generated/llm_cache.jsonl."""
+    base = os.environ.get("LLM_DATA_DIR")
+    return Path(base) / "llm_cache.jsonl" if base else _CACHE_FILE
+
+
 # 5 min by default — large models can be slow on first token; a reasoning
 # model under load from many parallel runs needs more (LLM_HTTP_TIMEOUT)
 _HTTP_TIMEOUT = float(os.environ.get("LLM_HTTP_TIMEOUT", "300"))
 DEFAULT_MAX_TOKENS: int = int(os.environ.get("LLM_MAX_TOKENS", "1024"))
 
-# In-memory cache: loaded lazily on first use, updated on every write so
-# repeated call()s within one process never re-read the file from disk.
-_CACHE: dict[str, str] | None = None
+# In-memory cache per cache file: loaded lazily on first use, updated on
+# every write so repeated call()s within one process never re-read the file.
+_CACHES: dict[Path, dict[str, str]] = {}
 
 
 @dataclass(frozen=True)
@@ -80,11 +96,11 @@ def _cache_key(model: str, messages: list[dict[str, str]], sample_idx: int = 0) 
     return hashlib.sha256(payload.encode()).hexdigest()
 
 
-def _read_cache() -> dict[str, str]:
-    if not _CACHE_FILE.exists():
+def _read_cache(path: Path) -> dict[str, str]:
+    if not path.exists():
         return {}
     cache: dict[str, str] = {}
-    with _CACHE_FILE.open(encoding="utf-8") as fh:
+    with path.open(encoding="utf-8") as fh:
         for line in fh:
             line = line.strip()
             if not line:
@@ -98,10 +114,10 @@ def _read_cache() -> dict[str, str]:
 
 
 def _get_cache() -> dict[str, str]:
-    global _CACHE
-    if _CACHE is None:
-        _CACHE = _read_cache()
-    return _CACHE
+    path = _cache_file()
+    if path not in _CACHES:
+        _CACHES[path] = _read_cache(path)
+    return _CACHES[path]
 
 
 def _append_cache(
@@ -114,7 +130,7 @@ def _append_cache(
     cached: bool,
     messages: list[dict[str, str]],
 ) -> None:
-    _CACHE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    path = _cache_file()
     entry = {
         "key": key,
         "content": content,
@@ -127,10 +143,10 @@ def _append_cache(
         "messages": messages,
         "backend": LLM_BACKEND,
     }
-    append_line(_CACHE_FILE, json.dumps(entry, ensure_ascii=False))
+    append_line(path, json.dumps(entry, ensure_ascii=False))
     # Keep the in-memory cache in sync so the next call() doesn't re-read disk.
-    if _CACHE is not None:
-        _CACHE[key] = content
+    if path in _CACHES:
+        _CACHES[path][key] = content
 
 
 def _call_ollama(
@@ -188,17 +204,32 @@ def _call_openai(
     # with --reasoning-parser vLLM moves the reasoning to reasoning_content;
     # content is null when the token budget ran out before the answer
     content = _strip_reasoning(choice["message"].get("content") or "")
+    finish = choice.get("finish_reason")
+    if not content.strip() and finish == "stop":
+        # R1 sometimes ends without a separate answer and the parser leaves
+        # the whole output in reasoning_content (1 of 28 calls, 06.12.2026);
+        # its last code block is the final code -- validation checks it anyway
+        content = _last_code_block(choice["message"].get("reasoning_content") or "")
     if not content.strip():
+        hint = "raise LLM_MAX_TOKENS" if finish == "length" else "no code in the answer"
         raise RuntimeError(
-            f"empty answer (finish_reason={choice.get('finish_reason')}, "
-            f"completion_tokens={usage.get('completion_tokens', 0)}); "
-            "raise LLM_MAX_TOKENS"
+            f"empty answer (finish_reason={finish}, "
+            f"completion_tokens={usage.get('completion_tokens', 0)}); {hint}"
         )
     return (
         content,
         usage.get("prompt_tokens", 0),
         usage.get("completion_tokens", 0),
     )
+
+
+def _last_code_block(text: str) -> str:
+    """The last ```-fenced block of `text` with its fences, or ""."""
+    parts = text.split("```")
+    if len(parts) < 3:
+        return ""
+    body = parts[-2] if len(parts) % 2 == 1 else parts[-3]
+    return f"```{body}```"
 
 
 def _strip_reasoning(content: str) -> str:
@@ -218,7 +249,7 @@ def call(
     use_cache: bool = True,
     sample_idx: int = 0,
 ) -> LLMResponse:
-    """Send a chat request to the configured backend; return cached response when available.
+    """Send a chat request to the configured backend (cached response if any).
 
     Args:
         messages:    OpenAI-style list of {role, content} dicts.

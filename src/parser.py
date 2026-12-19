@@ -120,9 +120,40 @@ def _parse_event_resources(resources_node: ET.Element | None) -> list[EventResou
     return resources
 
 
-def _parse_events(events_node: ET.Element | None) -> list[Event]:
+def _expand_event_resource_groups(
+    explicit: list[EventResource],
+    groups_node: ET.Element | None,
+    group_members: dict[str, list[str]],
+) -> list[EventResource]:
+    """Appends the members of an Event's <ResourceGroups> to its resources.
+
+    Per the XHSTT spec every resource of each listed group is preassigned to
+    the event, without a role. The GR-* and NL-KP-03/05 instances attach
+    school classes to lessons this way only, so skipping the element drops
+    the classes from every lesson (issue #90). A resource already on the
+    event (explicitly or via an earlier group) is not added twice.
+    """
+    if groups_node is None:
+        return explicit
+    resources = list(explicit)
+    present = {r.resource_ref for r in explicit if r.resource_ref is not None}
+    for group_ref in _parse_refs_list(groups_node, "ResourceGroup"):
+        for resource_ref in group_members.get(group_ref, []):
+            if resource_ref not in present:
+                present.add(resource_ref)
+                resources.append(EventResource(role="", resource_ref=resource_ref))
+    return resources
+
+
+def _parse_events(
+    events_node: ET.Element | None,
+    group_members: dict[str, list[str]] | None = None,
+) -> list[Event]:
+    """group_members maps a ResourceGroup id to its member Resource ids, in
+    document order; needed to expand an Event's <ResourceGroups>."""
     if events_node is None:
         return []
+    members = group_members or {}
     events = []
     for e in events_node.findall("Event"):
         course_node = e.find("Course")
@@ -141,7 +172,11 @@ def _parse_events(events_node: ET.Element | None) -> list[Event]:
                 if time_node is not None
                 else None,
                 workload=int(workload_text) if workload_text is not None else None,
-                resources=_parse_event_resources(e.find("Resources")),
+                resources=_expand_event_resource_groups(
+                    _parse_event_resources(e.find("Resources")),
+                    e.find("ResourceGroups"),
+                    members,
+                ),
                 group_refs=_collect_group_refs(event_groups_node)
                 if event_groups_node is not None
                 else [],
@@ -294,6 +329,11 @@ def parse_archive(xml_text: str) -> list[Instance]:
         times_node = instance_node.find("Times")
         resources_node = instance_node.find("Resources")
         events_node = instance_node.find("Events")
+        resources = _parse_resources(resources_node)
+        group_members: dict[str, list[str]] = {}
+        for resource in resources:
+            for group_ref in resource.group_refs:
+                group_members.setdefault(group_ref, []).append(resource.id)
         instances.append(
             Instance(
                 id=instance_node.attrib["Id"],
@@ -304,9 +344,9 @@ def parse_archive(xml_text: str) -> list[Instance]:
                     _find(resources_node, "ResourceTypes")
                 ),
                 resource_groups=_parse_groups(_find(resources_node, "ResourceGroups")),
-                resources=_parse_resources(resources_node),
+                resources=resources,
                 event_groups=_parse_groups(_find(events_node, "EventGroups")),
-                events=_parse_events(events_node),
+                events=_parse_events(events_node, group_members),
                 constraints=_parse_constraints(instance_node.find("Constraints")),
             )
         )

@@ -30,10 +30,15 @@
 #   cd <katalog projektu>          # wyniki i logi trafią do tego katalogu
 #   sbatch -A <KONTO> scripts/slurm_exp_matrix_static.sh
 #   sbatch -A <KONTO> -w obl2 scripts/slurm_exp_matrix_static.sh   # konkretny węzeł
+#   sbatch -A <KONTO> -p pmem -w pmem-1 scripts/slurm_exp_matrix_static.sh  # pmem (96 wątków)
 #   EXP_PHASES="selektory ablacja" sbatch -A <KONTO> --export=ALL \
 #       scripts/slurm_exp_matrix_static.sh                             # wybrane fazy
 #   EXP_PREFIX=proba EXP_SEEDS="0 1" EXP_SHORT=1 \
 #       sbatch -A <KONTO> --export=ALL scripts/slurm_exp_matrix_static.sh   # próba ~10 min
+#
+# pmem-[1-6]: Intel Xeon Gold 6252N, 2×24c = 96 wątków, 192 GB.
+# nproc=96 → WORKERS=90 (96-6). -p pmem nadpisuje #SBATCH -p obl.
+# --mem 0 (cała pamięć węzła) i --exclusive działają na pmem bez zmian.
 
 #SBATCH -J exp_static_24h
 # węzły obl1/obl2 (CPU) są w partycji obl -- nie hgx, jak podaje instrukcja
@@ -56,7 +61,7 @@ PHASES="${EXP_PHASES:-selektory akceptacja preset ablacja budzet}"
 
 # 13 instancji w zakresie pracy (wszystkie zasoby przypisane z góry)
 INSTANCES="${EXP_INSTANCES:-BR-SA-00 BR-SM-00 BR-SN-00 FI-WP-06 FI-MP-06 FI-PB-98 GR-P3-10 GR-PA-08 GR-H1-97 ZA-LW-09 ZA-WD-09 IT-I4-96 KS-PR-11}"
-SELECTORS="${EXP_SELECTORS:-random epsilon-greedy ucb ucb-preprocessing}"
+SELECTORS="${EXP_SELECTORS:-random epsilon-greedy ucb}"
 SEEDS="${EXP_SEEDS:-$(seq -s' ' 0 49)}"
 # jeden przebieg na wątek; przy dużym przydziale 6 wątków zostaje dla
 # systemu i procesu głównego, przy małym (<= 12) wszystkie idą na przebiegi

@@ -3,6 +3,7 @@ from pathlib import Path
 
 from src.construct import build_initial
 from src.evaluator_ref import resolve_occurrences
+from src.model import Solution
 from src.parser import parse_archive
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -313,3 +314,142 @@ def test_build_greedy_is_deterministic_given_the_same_seed():
     a = build_greedy(instance, random.Random(3))
     b = build_greedy(instance, random.Random(3))
     assert a == b
+
+
+# Two days of three periods; E1 lasts five periods and no SplitEventsConstraint
+# covers it, so in one piece it fits no day (issue #90, ZA-LW-09 / ZA-WD-09).
+LONGER_THAN_A_DAY_ARCHIVE = """<HighSchoolTimetableArchive>
+  <Instances>
+    <Instance Id="I1">
+      <MetaData><Name>Test</Name></MetaData>
+      <Times>
+        <TimeGroups>
+          <Day Id="D1"><Name>D1</Name></Day>
+          <Day Id="D2"><Name>D2</Name></Day>
+        </TimeGroups>
+        <Time Id="A1"><Name>A1</Name><Day Reference="D1"/></Time>
+        <Time Id="A2"><Name>A2</Name><Day Reference="D1"/></Time>
+        <Time Id="A3"><Name>A3</Name><Day Reference="D1"/></Time>
+        <Time Id="B1"><Name>B1</Name><Day Reference="D2"/></Time>
+        <Time Id="B2"><Name>B2</Name><Day Reference="D2"/></Time>
+        <Time Id="B3"><Name>B3</Name><Day Reference="D2"/></Time>
+      </Times>
+      <Resources><ResourceTypes></ResourceTypes><ResourceGroups></ResourceGroups></Resources>
+      <Events>
+        <EventGroups></EventGroups>
+        <Event Id="E1"><Name>E1</Name><Duration>5</Duration><Resources></Resources></Event>
+      </Events>
+      <Constraints></Constraints>
+    </Instance>
+  </Instances>
+</HighSchoolTimetableArchive>"""
+
+
+def test_build_initial_splits_an_event_longer_than_any_day_into_placeable_pieces() -> (
+    None
+):
+    from src.evaluator_ref import valid_start_time_ids
+
+    instance = parse_archive(LONGER_THAN_A_DAY_ARCHIVE)[0]
+    for seed in range(5):
+        solution = build_initial(instance, random.Random(seed))
+        pieces = [se for se in solution.events if se.event_ref == "E1"]
+        assert sorted(se.duration or 0 for se in pieces) == [2, 3]
+        for se in pieces:
+            assert se.time_ref in valid_start_time_ids(instance, se.duration or 1)
+
+
+# One day of six periods. E1 (duration 4) is covered by a SpreadEventsConstraint;
+# E2 (duration 2) by a SplitEventsConstraint only when `with_split` is set.
+def _spread_archive(with_split: bool) -> str:
+    times_xml = "".join(
+        f'<Time Id="T{i}"><Name>T{i}</Name><Day Reference="D1"/></Time>'
+        for i in range(1, 7)
+    )
+    split_xml = (
+        """<SplitEventsConstraint Id="SE1">
+          <Name>Split</Name><Required>true</Required><Weight>1</Weight>
+          <CostFunction>Linear</CostFunction>
+          <AppliesTo><Events><Event Reference="E2"/></Events></AppliesTo>
+          <MinimumDuration>1</MinimumDuration><MaximumDuration>2</MaximumDuration>
+          <MinimumAmount>1</MinimumAmount><MaximumAmount>2</MaximumAmount>
+        </SplitEventsConstraint>"""
+        if with_split
+        else ""
+    )
+    return f"""<HighSchoolTimetableArchive>
+  <Instances>
+    <Instance Id="I1">
+      <MetaData><Name>Test</Name></MetaData>
+      <Times>
+        <TimeGroups><Day Id="D1"><Name>D1</Name></Day></TimeGroups>
+        {times_xml}
+      </Times>
+      <Resources><ResourceTypes></ResourceTypes><ResourceGroups></ResourceGroups></Resources>
+      <Events>
+        <EventGroups><EventGroup Id="gr_S"><Name>S</Name></EventGroup></EventGroups>
+        <Event Id="E1"><Name>E1</Name><Duration>4</Duration><Resources></Resources>
+          <EventGroups><EventGroup Reference="gr_S"/></EventGroups></Event>
+        <Event Id="E2"><Name>E2</Name><Duration>2</Duration><Resources></Resources></Event>
+      </Events>
+      <Constraints>
+        {split_xml}
+        <SpreadEventsConstraint Id="SP1">
+          <Name>Spread</Name><Required>true</Required><Weight>1</Weight>
+          <CostFunction>Linear</CostFunction>
+          <AppliesTo><EventGroups><EventGroup Reference="gr_S"/></EventGroups></AppliesTo>
+          <TimeGroups>
+            <TimeGroup Reference="D1"><Minimum>0</Minimum><Maximum>4</Maximum></TimeGroup>
+          </TimeGroups>
+        </SpreadEventsConstraint>
+      </Constraints>
+    </Instance>
+  </Instances>
+</HighSchoolTimetableArchive>"""
+
+
+def _piece_durations(solution: Solution, event_ref: str) -> list[int]:
+    return sorted(
+        se.duration or 0 for se in solution.events if se.event_ref == event_ref
+    )
+
+
+def test_spread_without_split_constraints_gives_single_periods() -> None:
+    # No SplitEventsConstraint in the instance: XHSTT allows any split, and the
+    # SpreadEvents per-day limit only makes sense for split events (ZA-WD-09).
+    instance = parse_archive(_spread_archive(with_split=False))[0]
+    solution = build_initial(instance, random.Random(0))
+    assert _piece_durations(solution, "E1") == [1, 1, 1, 1]
+    assert _piece_durations(solution, "E2") == [2]  # no SpreadEvents: stays whole
+
+
+def test_spread_events_stay_whole_when_instance_has_split_constraints() -> None:
+    # The instance chooses which events to split (GR-P3-10): E1 stays in one piece.
+    instance = parse_archive(_spread_archive(with_split=True))[0]
+    solution = build_initial(instance, random.Random(0))
+    assert _piece_durations(solution, "E1") == [4]
+    assert _piece_durations(solution, "E2") == [2]
+
+
+def test_za_wd_09_classes_fit_their_week_after_splitting() -> None:
+    # In whole pieces no ZA-WD-09 class fits its 6 days x 7 periods (at least
+    # 42 clashes whatever the times); in single periods every piece fits a day.
+    import pytest
+
+    archive = Path(__file__).parent.parent / "data" / "xhstt2014" / "XHSTT-2014.xml"
+    if (
+        not archive.exists()
+        or archive.read_text(encoding="utf-8")[:200].find("git-lfs") >= 0
+    ):
+        pytest.skip("brak archiwum XHSTT-2014")
+    instance = next(
+        i
+        for i in parse_archive(archive.read_text(encoding="utf-8"))
+        if i.id == "ZA-WD-09"
+    )
+    solution = build_initial(instance, random.Random(0))
+    by_event: dict[str, int] = {}
+    for se in solution.events:
+        assert se.duration == 1
+        by_event[se.event_ref] = by_event.get(se.event_ref, 0) + 1
+    assert by_event == {e.id: e.duration for e in instance.events}

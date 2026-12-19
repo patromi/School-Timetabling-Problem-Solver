@@ -39,6 +39,21 @@ konfiguracjach wygranych w drugiej rundzie (V2_BEST):
   report3    ucb i ucb-lex względem random oraz ucb-lex względem ucb
              -> <out>/test_report.csv
 
+Czwarta runda (--stages race race_final test4_100 test4_300 report4, domyślnie
+do data/results/tuning_v4) stroi łącznie SA i selektor metodą Iterated F-race
+(src/frace.py), osobno dla random, epsilon-greedy i UCB, z tym samym budżetem.
+Strojone są T0 i t_end SA oraz parametry selektora. Liczona ewaluatorem
+zgodnym z HSEval (PR #90); perturbacje wyłączone:
+
+  race        3 wyścigi naraz, 100k iteracji, 6 inst., seedy 500+
+              (krok wyścigu = jeden seed na 6 instancjach), do 3500
+              przebiegów na selektor -> <out>/race_<selektor>.csv
+  race_final  dogrywka elit (do 3 na selektor), 300k it., seedy 550-559
+              -> <out>/best_config.json
+  test4_100   4 selektory, 100k it., seedy 600-649               13 inst.
+  test4_300   4 selektory, 300k it., seedy 600-629               13 inst.
+  report4     werdykt względem random -> <out>/test_report.csv
+
 Seedy 200-249 widzieliśmy już w pierwszej rundzie, więc test używa nowych.
 Wariant bez perturbacji zachowuje progi stanów UCB z idle = 6000 (idle wyznacza
 też te progi), żeby różnił się od niego tylko brakiem perturbacji.
@@ -56,6 +71,8 @@ Użycie:
     uv run python scripts/tune_selector.py --stages sa2 sa2final test2_100 \
         test2_300 report2
     uv run python scripts/tune_selector.py --stages reward100 reward300 report3
+    uv run python scripts/tune_selector.py --stages race race_final
+    uv run python scripts/tune_selector.py --stages test4_100 test4_300 report4
     uv run python scripts/tune_selector.py --short --out <katalog>   # próba
 """
 
@@ -66,9 +83,16 @@ import json
 import os
 import random
 import sys
+import tempfile
 import time
 from collections import defaultdict
-from concurrent.futures import ProcessPoolExecutor, as_completed
+from concurrent.futures import (
+    FIRST_COMPLETED,
+    Future,
+    ProcessPoolExecutor,
+    as_completed,
+    wait,
+)
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -78,15 +102,34 @@ from scipy.stats import binomtest, rankdata, wilcoxon
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
+from src.frace import (  # noqa: E402
+    Param,
+    ParamSpace,
+    Point,
+    RaceSettings,
+    RaceStatus,
+    RunKey,
+    plan_race,
+    point_id,
+)
+
 ARCHIVE = ROOT / "data" / "xhstt2014" / "XHSTT-2014.xml"
 STAGES = ["sa", "ucb", "ucb2", "test100", "test300", "report"]
 STAGES_V2 = ["sa2", "sa2final", "test2_100", "test2_300", "report2"]
 STAGES_V3 = ["reward100", "reward300", "report3"]
-ROUNDS = {1: STAGES, 2: STAGES_V2, 3: STAGES_V3}
-REPORT_STAGES = ("report", "report2", "report3")
-OUT_NAMES = {1: "tuning", 2: "tuning_v2", 3: "tuning_v3"}
+STAGES_V4 = ["race", "race_final", "test4_100", "test4_300", "report4"]
+ROUNDS = {1: STAGES, 2: STAGES_V2, 3: STAGES_V3, 4: STAGES_V4}
+REPORT_STAGES = ("report", "report2", "report3", "report4")
+OUT_NAMES = {1: "tuning", 2: "tuning_v2", 3: "tuning_v3", 4: "tuning_v4"}
 
-TUNE_INSTANCES = ["BR-SA-00", "FI-WP-06", "FI-MP-06", "GR-PA-08", "GR-H1-97", "ZA-LW-09"]
+TUNE_INSTANCES = [
+    "BR-SA-00",
+    "FI-WP-06",
+    "FI-MP-06",
+    "GR-PA-08",
+    "GR-H1-97",
+    "ZA-LW-09",
+]
 ALL_INSTANCES = [
     "BR-SA-00",
     "BR-SM-00",
@@ -122,6 +165,9 @@ CSV_FIELDS = [
     "states",
     "perturb",
     "reward",
+    "epsilon",
+    "eps_alpha",
+    "t_end",
     "instance",
     "seed",
     "iterations",
@@ -151,6 +197,12 @@ class Grid:
     seeds_tune: tuple[int, ...]
     seeds_final: tuple[int, ...]
     seeds_test: dict[str, tuple[int, ...]]
+    # czwarta runda (Iterated F-race); w starszych rundach nieużywane
+    race_budget: int = 0
+    race_seed_base: int = 500
+    race_final_seeds: tuple[int, ...] = ()
+    race_final_iterations: int = 0
+    race_final_top: int = 3
 
 
 FULL = Grid(
@@ -223,6 +275,26 @@ SHORT_V3 = replace(
     test_budgets={"reward100": 300, "reward300": 600},
     seeds_test={"reward100": (400, 401), "reward300": (400, 401)},
 )
+FULL_V4 = replace(
+    FULL,
+    test_budgets={"test4_100": 100_000, "test4_300": 300_000},
+    seeds_test={
+        "test4_100": tuple(range(600, 650)),
+        "test4_300": tuple(range(600, 630)),
+    },
+    race_budget=3500,
+    race_final_seeds=tuple(range(550, 560)),
+    race_final_iterations=300_000,
+)
+SHORT_V4 = replace(
+    SHORT,
+    test_budgets={"test4_100": 300, "test4_300": 600},
+    seeds_test={"test4_100": (600, 601), "test4_300": (600, 601)},
+    race_budget=60,
+    race_final_seeds=(550, 551),
+    race_final_iterations=600,
+    race_final_top=2,
+)
 GRIDS = {
     (1, False): FULL,
     (1, True): SHORT,
@@ -230,6 +302,8 @@ GRIDS = {
     (2, True): SHORT_V2,
     (3, False): FULL_V3,
     (3, True): SHORT_V3,
+    (4, False): FULL_V4,
+    (4, True): SHORT_V4,
 }
 
 
@@ -246,12 +320,21 @@ class Config:
     states: int = 6
     perturb: bool = True
     reward: str = "binary"  # src.lahc.REWARD_BINARY albo REWARD_LEX
+    # epsilon-greedy; domyślne jak w EpsilonGreedySelector (rundy 1-3)
+    epsilon: float = 0.1
+    eps_alpha: float = 0.05
+    # końcowa temperatura SA; 1 jak w AutoSAAcceptance (rundy 1-3)
+    t_end: float = 1.0
 
     @property
     def id(self) -> str:
         suffix = "" if self.perturb else "|bez_perturbacji"
         if self.reward != "binary":
             suffix += f"|nagroda={self.reward}"
+        if (self.epsilon, self.eps_alpha) != (0.1, 0.05):
+            suffix += f"|eps={self.epsilon:g}|eps_a={self.eps_alpha:g}"
+        if self.t_end != 1.0:
+            suffix += f"|t_end={self.t_end:g}"
         return (
             f"{self.selector}|t0={self.t0:g}|idle={self.idle}|c={self.c:g}"
             f"|a={self.alpha:g}|b={self.bonus:g}|s={self.states}{suffix}"
@@ -274,7 +357,9 @@ def _instance(instance_id: str) -> Any:
     return _instances[instance_id]
 
 
-def _make_selector(cfg: Config, instance: Any, pool: list[Any]) -> tuple[Any, list[Any]]:
+def _make_selector(
+    cfg: Config, instance: Any, pool: list[Any]
+) -> tuple[Any, list[Any]]:
     from src.preprocessing import (
         analyze_instance,
         filter_heuristic_pool,
@@ -290,7 +375,7 @@ def _make_selector(cfg: Config, instance: Any, pool: list[Any]) -> tuple[Any, li
     if cfg.selector == "random":
         return RandomSelector(), pool
     if cfg.selector == "epsilon-greedy":
-        return EpsilonGreedySelector(), pool
+        return EpsilonGreedySelector(epsilon=cfg.epsilon, alpha=cfg.eps_alpha), pool
     if cfg.selector in ("ucb", "ucb-lex"):
         return UCBSelector(**ucb_args), pool
     if cfg.selector == "ucb-preprocessing":
@@ -320,7 +405,10 @@ def run_task(task: Task) -> Row:
     inf0, obj0 = evaluate_cost_components(instance, initial)
     selector, pool = _make_selector(cfg, instance, list(MANUAL_HEURISTICS))
     acceptance = AutoSAAcceptance(
-        t0_factor=cfg.t0, iteration_budget=iterations, reheat="remaining"
+        t0_factor=cfg.t0,
+        t_end=cfg.t_end,
+        iteration_budget=iterations,
+        reheat="remaining",
     )
 
     log_file = None
@@ -395,7 +483,16 @@ def run_task(task: Task) -> Row:
 def read_rows(path: Path) -> list[Row]:
     if not path.exists():
         return []
-    ints = ("idle", "states", "seed", "iterations", "inf_before", "obj_before", "inf", "obj")
+    ints = (
+        "idle",
+        "states",
+        "seed",
+        "iterations",
+        "inf_before",
+        "obj_before",
+        "inf",
+        "obj",
+    )
     floats = ("t0", "c", "alpha", "bonus", "elapsed_s")
     with path.open(newline="", encoding="utf-8") as f:
         rows: list[Row] = list(csv.DictReader(f))
@@ -406,6 +503,10 @@ def read_rows(path: Path) -> list[Row]:
         r["perturb"] = r.get("perturb", "True") == "True"
         # pliki sprzed trzeciej rundy: zawsze nagroda binarna
         r["reward"] = r.get("reward") or "binary"
+        # pliki sprzed czwartej rundy: domyślne epsilon-greedy
+        r["epsilon"] = float(r.get("epsilon") or 0.1)
+        r["eps_alpha"] = float(r.get("eps_alpha") or 0.05)
+        r["t_end"] = float(r.get("t_end") or 1.0)
     return rows
 
 
@@ -424,6 +525,9 @@ def config_of(row: Row) -> Config:
         states=row["states"],
         perturb=row["perturb"],
         reward=row["reward"],
+        epsilon=row["epsilon"],
+        eps_alpha=row["eps_alpha"],
+        t_end=row["t_end"],
     )
 
 
@@ -484,7 +588,9 @@ def complete_rows(out: Path, stage: str, tasks: list[Task]) -> list[Row]:
         for r in read_rows(out / f"{stage}.csv")
         if (r["config_id"], r["instance"], r["seed"]) in wanted
     ]
-    missing = len(wanted) - len({(r["config_id"], r["instance"], r["seed"]) for r in rows})
+    missing = len(wanted) - len(
+        {(r["config_id"], r["instance"], r["seed"]) for r in rows}
+    )
     if missing:
         raise SystemExit(
             f"Etap {stage}: brakuje {missing} z {len(wanted)} przebiegów. "
@@ -496,7 +602,9 @@ def complete_rows(out: Path, stage: str, tasks: list[Task]) -> list[Row]:
 # ── plan etapów ────────────────────────────────────────────────────────────
 
 
-def tasks_for(configs: list[Config], instances: Any, seeds: Any, iters: int) -> list[Task]:
+def tasks_for(
+    configs: list[Config], instances: Any, seeds: Any, iters: int
+) -> list[Task]:
     return [(c, i, s, iters, None) for c in configs for i in instances for s in seeds]
 
 
@@ -506,7 +614,9 @@ def sa_tasks(grid: Grid) -> list[Task]:
         for sel in ("random", "ucb")
         for t0, idle in itertools.product(grid.t0, grid.idle)
     ]
-    return tasks_for(configs, grid.tune_instances, grid.seeds_tune, grid.tune_iterations)
+    return tasks_for(
+        configs, grid.tune_instances, grid.seeds_tune, grid.tune_iterations
+    )
 
 
 def best_sa(out: Path, grid: Grid, selector: str) -> Config:
@@ -522,7 +632,9 @@ def ucb_tasks(out: Path, grid: Grid) -> list[Task]:
             grid.c, grid.alpha, grid.bonus, grid.states
         )
     ]
-    return tasks_for(configs, grid.tune_instances, grid.seeds_tune, grid.tune_iterations)
+    return tasks_for(
+        configs, grid.tune_instances, grid.seeds_tune, grid.tune_iterations
+    )
 
 
 def ucb2_tasks(out: Path, grid: Grid) -> list[Task]:
@@ -541,7 +653,13 @@ def best_configs(out: Path, grid: Grid) -> dict[str, Config]:
         "epsilon-greedy": Config("epsilon-greedy", rnd.t0, rnd.idle),
         "ucb": ucb,
         "ucb-preprocessing": Config(
-            "ucb-preprocessing", ucb.t0, ucb.idle, ucb.c, ucb.alpha, ucb.bonus, ucb.states
+            "ucb-preprocessing",
+            ucb.t0,
+            ucb.idle,
+            ucb.c,
+            ucb.alpha,
+            ucb.bonus,
+            ucb.states,
         ),
     }
 
@@ -556,7 +674,9 @@ def sa2_tasks(grid: Grid) -> list[Task]:
         for sel in ("random", "ucb")
         for t0, idle in itertools.product(grid.t0, grid.idle)
     ]
-    return tasks_for(configs, grid.tune_instances, grid.seeds_tune, grid.tune_iterations)
+    return tasks_for(
+        configs, grid.tune_instances, grid.seeds_tune, grid.tune_iterations
+    )
 
 
 def sa2final_tasks(out: Path, grid: Grid) -> list[Task]:
@@ -591,6 +711,255 @@ V2_BEST = {
 }
 
 
+# ── czwarta runda: Iterated F-race ─────────────────────────────────────────
+
+RACE_SELECTORS = ("random", "epsilon-greedy", "ucb")
+_T0 = Param("t0", "real", 1e-4, 1e-1, log=True)
+# temperatura końcowa w jednostkach kosztu: przy 1 pogorszenie o 1 punkt miękki
+# przechodzi na końcu z prawdopodobieństwem ok. 37%
+_T_END = Param("t_end", "real", 1e-2, 10.0, log=True)
+RACE_SPACES: dict[str, ParamSpace] = {
+    "random": (_T0, _T_END),
+    "epsilon-greedy": (
+        _T0,
+        _T_END,
+        Param("epsilon", "real", 0.01, 0.5, log=True),
+        Param("alpha", "real", 1e-3, 0.2, log=True),
+    ),
+    "ucb": (
+        _T0,
+        _T_END,
+        Param("c", "real", 1e-3, 1.0, log=True),
+        Param("alpha", "real", 1e-3, 0.2, log=True),
+        Param("bonus", "real", 0.0, 1.0),
+        Param("states", "cat", choices=(2, 6)),
+        Param("reward", "cat", choices=("binary", "lex")),
+        Param("idle", "int", 1500, 25000, log=True),
+    ),
+}
+# bez perturbacji idle wyznacza tylko progi stanów UCB; pozostałe selektory
+# dostają wartość z rundy 2
+RACE_IDLE = 6000
+# losowanie konfiguracji: osobny, stały seed dla każdego wyścigu
+RACE_RNG_SEED = {"random": 4001, "epsilon-greedy": 4002, "ucb": 4003}
+
+
+def config_from_point(selector: str, point: Point) -> Config:
+    """Konfiguracja wyścigu -> konfiguracja solvera."""
+    base = Config(
+        selector,
+        t0=float(point["t0"]),
+        idle=RACE_IDLE,
+        perturb=False,
+        t_end=float(point["t_end"]),
+    )
+    if selector == "epsilon-greedy":
+        return replace(
+            base, epsilon=float(point["epsilon"]), eps_alpha=float(point["alpha"])
+        )
+    if selector == "ucb":
+        return replace(
+            base,
+            c=float(point["c"]),
+            alpha=float(point["alpha"]),
+            bonus=float(point["bonus"]),
+            states=int(point["states"]),
+            reward=str(point["reward"]),
+            idle=int(point["idle"]),
+        )
+    return base
+
+
+def point_from_config(cfg: Config) -> Point:
+    """Odwrotność config_from_point (do odczytu wyników wyścigu z CSV)."""
+    sa: Point = {"t0": cfg.t0, "t_end": cfg.t_end}
+    if cfg.selector == "epsilon-greedy":
+        return {**sa, "epsilon": cfg.epsilon, "alpha": cfg.eps_alpha}
+    if cfg.selector == "ucb":
+        return {
+            **sa,
+            "c": cfg.c,
+            "alpha": cfg.alpha,
+            "bonus": cfg.bonus,
+            "states": cfg.states,
+            "reward": cfg.reward,
+            "idle": cfg.idle,
+        }
+    return sa
+
+
+def race_settings(grid: Grid) -> list[RaceSettings]:
+    return [
+        RaceSettings(
+            name=sel,
+            space=RACE_SPACES[sel],
+            instances=grid.tune_instances,
+            budget=grid.race_budget,
+            seed_base=grid.race_seed_base,
+            rng_seed=RACE_RNG_SEED[sel],
+        )
+        for sel in RACE_SELECTORS
+    ]
+
+
+def race_path(out: Path, selector: str) -> Path:
+    return out / f"race_{selector}.csv"
+
+
+def race_results(rows: list[Row]) -> dict[RunKey, float]:
+    """Wyniki wyścigu w kluczach src.frace: (id punktu, instancja, seed)."""
+    return {
+        (point_id(point_from_config(config_of(r))), r["instance"], r["seed"]): float(
+            lex(r)
+        )
+        for r in rows
+    }
+
+
+def append_rows(path: Path, rows: list[Row]) -> None:
+    new = not path.exists() or path.stat().st_size == 0
+    with path.open("a", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=CSV_FIELDS, extrasaction="ignore")
+        if new:
+            writer.writeheader()
+        writer.writerows(rows)
+
+
+class RaceRunner:
+    """Trzy wyścigi w jednej puli procesów.
+
+    Każdy wyścig czeka tylko na własne przebiegi: gdy skończą się wszystkie,
+    o które poprosił, plan_race podejmuje kolejne decyzje i zleca następne.
+    Wyniki trafiają do CSV po każdej partii, więc przerwane zadanie SLURM
+    wznawia się od ostatniej zapisanej partii.
+    """
+
+    def __init__(self, out: Path, grid: Grid, pool: ProcessPoolExecutor) -> None:
+        self.out = out
+        self.grid = grid
+        self.pool = pool
+        self.races = {s.name: s for s in race_settings(grid)}
+        self.results = {
+            name: race_results(read_rows(race_path(out, name))) for name in self.races
+        }
+        self.finished: dict[str, RaceStatus] = {}
+        self.in_flight: dict[Future[Row], tuple[str, Task]] = {}
+        self.unsaved: dict[str, list[Row]] = defaultdict(list)
+        self.failures: dict[tuple[str, str, int], int] = defaultdict(int)
+
+    def save(self, name: str) -> None:
+        if not self.unsaved[name]:
+            return
+        try:
+            append_rows(race_path(self.out, name), self.unsaved[name])
+            self.unsaved[name] = []
+        except OSError as exc:  # NFS: spróbujemy przy następnej partii
+            _safe_print(f"  {name}: zapis CSV nieudany ({exc!r}), ponowię")
+
+    def refill(self, name: str) -> None:
+        self.save(name)
+        settings = self.races[name]
+        status = plan_race(settings, self.results[name])
+        if status.done:
+            self.finished[name] = status
+            best = point_id(status.elites[0]) if status.elites else "-"
+            _safe_print(f"  {name}: koniec ({status.used} przebiegów), elita: {best}")
+            return
+        _safe_print(
+            f"  {name}: zlecam {len(status.pending)} przebiegów "
+            f"(zużyte {status.used}/{settings.budget})"
+        )
+        for point, instance, seed in status.pending:
+            cfg = config_from_point(name, point)
+            task: Task = (cfg, instance, seed, self.grid.tune_iterations, None)
+            self.in_flight[self.pool.submit(run_task, task)] = (name, task)
+
+    def collect(self, future: Future[Row]) -> str:
+        name, task = self.in_flight.pop(future)
+        cfg, instance, seed = task[0], task[1], task[2]
+        try:
+            row = future.result()
+        except Exception as exc:  # brakujący wynik zostanie zlecony ponownie
+            key = (cfg.id, instance, seed)
+            self.failures[key] += 1
+            _safe_print(f"BŁĄD {cfg.id} {instance} seed {seed}: {exc!r}")
+            if self.failures[key] >= 2:
+                raise SystemExit(f"Przebieg {key} zawiódł dwa razy.") from exc
+            return name
+        self.unsaved[name].append(row)
+        key_f = (point_id(point_from_config(cfg)), instance, seed)
+        self.results[name][key_f] = float(lex(row))
+        return name
+
+    def run(self) -> dict[str, RaceStatus]:
+        for name in self.races:
+            self.refill(name)
+        while self.in_flight:
+            done, _ = wait(self.in_flight, return_when=FIRST_COMPLETED)
+            touched = {self.collect(future) for future in done}
+            busy = {name for name, _ in self.in_flight.values()}
+            for name in sorted(touched - busy):
+                self.refill(name)
+        for name in self.races:
+            self.save(name)
+        if any(self.unsaved.values()):
+            raise SystemExit("Nie udało się zapisać wszystkich wyników wyścigu.")
+        return self.finished
+
+
+def run_races(out: Path, grid: Grid, workers: int) -> None:
+    _safe_print(
+        f"\n=== race: {len(RACE_SELECTORS)} wyścigi, budżet {grid.race_budget} ==="
+    )
+    with ProcessPoolExecutor(max_workers=workers) as pool:
+        finished = RaceRunner(out, grid, pool).run()
+    elites = {}
+    for name, status in finished.items():
+        with (out / f"race_{name}_log.jsonl").open("w", encoding="utf-8") as f:
+            for entry in status.log:
+                f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        elites[name] = [asdict(config_from_point(name, p)) for p in status.elites]
+    (out / "race_elites.json").write_text(
+        json.dumps(elites, indent=2), encoding="utf-8"
+    )
+    _safe_print(f"  zapisano {out / 'race_elites.json'}")
+
+
+def race_elites(out: Path, grid: Grid) -> dict[str, list[Config]]:
+    """Elity zakończonych wyścigów, odtworzone z CSV (najlepsza pierwsza)."""
+    elites = {}
+    for settings in race_settings(grid):
+        rows = read_rows(race_path(out, settings.name))
+        status = plan_race(settings, race_results(rows))
+        if not status.done:
+            raise SystemExit(
+                f"Wyścig {settings.name} niedokończony. Uruchom ponownie --stages race."
+            )
+        elites[settings.name] = [
+            config_from_point(settings.name, p)
+            for p in status.elites[: grid.race_final_top]
+        ]
+    return elites
+
+
+def race_final_tasks(out: Path, grid: Grid) -> list[Task]:
+    configs = [c for cs in race_elites(out, grid).values() for c in cs]
+    return tasks_for(
+        configs, grid.tune_instances, grid.race_final_seeds, grid.race_final_iterations
+    )
+
+
+def best_configs_v4(out: Path, grid: Grid) -> dict[str, Config]:
+    """Zwycięzcy dogrywki elit przy 300k iteracji, osobno dla każdego selektora."""
+    rows = complete_rows(out, "race_final", race_final_tasks(out, grid))
+    best = {
+        sel: ranking([r for r in rows if r["selector"] == sel])[0]["config"]
+        for sel in RACE_SELECTORS
+    }
+    best["ucb-preprocessing"] = replace(best["ucb"], selector="ucb-preprocessing")
+    return best
+
+
 def round_of(stage: str) -> int:
     return next(r for r, stages in ROUNDS.items() if stage in stages)
 
@@ -600,7 +969,9 @@ def test_selectors(stage: str) -> list[str]:
 
 
 def test_tasks(out: Path, grid: Grid, stage: str) -> list[Task]:
-    if stage in STAGES_V3:
+    if stage in STAGES_V4:
+        configs = best_configs_v4(out, grid)
+    elif stage in STAGES_V3:
         configs = V2_BEST
     elif stage in STAGES_V2:
         configs = best_configs_v2(out, grid)
@@ -612,7 +983,9 @@ def test_tasks(out: Path, grid: Grid, stage: str) -> list[Task]:
             grid.test_instances, grid.seeds_test[stage]
         ):
             log = out / "logs" / stage / f"{instance}_{sel}_seed{seed:03d}.jsonl"
-            tasks.append((configs[sel], instance, seed, grid.test_budgets[stage], str(log)))
+            tasks.append(
+                (configs[sel], instance, seed, grid.test_budgets[stage], str(log))
+            )
     return tasks
 
 
@@ -627,7 +1000,17 @@ def stage_tasks(out: Path, grid: Grid, stage: str) -> list[Task]:
         return sa2_tasks(grid)
     if stage == "sa2final":
         return sa2final_tasks(out, grid)
+    if stage == "race_final":
+        return race_final_tasks(out, grid)
     return test_tasks(out, grid, stage)
+
+
+def _safe_print(*args: object) -> None:
+    """print() odporny na EIO — stdout idzie przez SLURM do pliku na NFS."""
+    try:
+        print(*args, flush=True)
+    except OSError:
+        pass
 
 
 def run_stage(out: Path, grid: Grid, stage: str, workers: int) -> None:
@@ -635,39 +1018,65 @@ def run_stage(out: Path, grid: Grid, stage: str, workers: int) -> None:
     path = out / f"{stage}.csv"
     done = {(r["config_id"], r["instance"], r["seed"]) for r in read_rows(path)}
     pending = [t for t in tasks if (t[0].id, t[1], t[2]) not in done]
-    print(
+    _safe_print(
         f"\n=== {stage}: {len(tasks)} przebiegów, zrobione {len(tasks) - len(pending)}, "
-        f"do zrobienia {len(pending)} ===",
-        flush=True,
+        f"do zrobienia {len(pending)} ==="
     )
     failed = 0
     if pending:
-        new_file = not path.exists()
-        with path.open("a", newline="", encoding="utf-8") as f:
-            # dopisując do starszego pliku trzymamy się jego nagłówka
-            fields = CSV_FIELDS
-            if not new_file:
+        # dopisując do starszego pliku trzymamy się jego nagłówka;
+        # pusty plik (np. po nieudanym git lfs pull) traktujemy jak nowy
+        fields = CSV_FIELDS
+        dest_new = not path.exists()
+        if not dest_new:
+            try:
                 with path.open(newline="", encoding="utf-8") as existing:
-                    fields = next(csv.reader(existing))
-            writer = csv.DictWriter(f, fieldnames=fields, extrasaction="ignore")
-            if new_file:
-                writer.writeheader()
-            with ProcessPoolExecutor(max_workers=workers) as pool:
-                futures = {pool.submit(run_task, t): t for t in pending}
-                for n, future in enumerate(as_completed(futures), 1):
-                    task = futures[future]
                     try:
-                        writer.writerow(future.result())
-                        f.flush()
-                    except Exception as exc:  # jeden błąd nie przerywa etapu
-                        failed += 1
-                        print(f"BŁĄD {task[0].id} {task[1]} seed {task[2]}: {exc!r}")
-                    if n % max(1, len(pending) // 20) == 0:
-                        print(f"  {stage}: {n}/{len(pending)}", flush=True)
+                        fields = next(csv.reader(existing))
+                    except StopIteration:
+                        dest_new = True  # plik pusty — zacznij od nagłówka
+            except OSError:
+                pass
+        # piszemy do /tmp (lokalny dysk węzła) żeby uniknąć EIO na NFS
+        # podczas długiego przebiegu; wyniki dołączamy do path jednorazowo po zakończeniu
+        fd, tmp_name = tempfile.mkstemp(suffix=f"_{stage}.csv", prefix="tune_")
+        try:
+            with os.fdopen(fd, "w", newline="", encoding="utf-8") as tmp_f:
+                writer = csv.DictWriter(tmp_f, fieldnames=fields, extrasaction="ignore")
+                writer.writeheader()
+                with ProcessPoolExecutor(max_workers=workers) as pool:
+                    futures = {pool.submit(run_task, t): t for t in pending}
+                    for n, future in enumerate(as_completed(futures), 1):
+                        task = futures[future]
+                        try:
+                            writer.writerow(future.result())
+                            tmp_f.flush()
+                        except Exception as exc:  # jeden błąd nie przerywa etapu
+                            failed += 1
+                            _safe_print(
+                                f"BŁĄD {task[0].id} {task[1]} seed {task[2]}: {exc!r}"
+                            )
+                        if n % max(1, len(pending) // 20) == 0:
+                            _safe_print(f"  {stage}: {n}/{len(pending)}")
+            # jednorazowy zapis wyników do NFS po zakończeniu puli
+            out.mkdir(parents=True, exist_ok=True)
+            with open(tmp_name, newline="", encoding="utf-8") as src:
+                new_rows = list(csv.DictReader(src))
+            with path.open("a", newline="", encoding="utf-8") as dst:
+                w2 = csv.DictWriter(dst, fieldnames=fields, extrasaction="ignore")
+                if dest_new:
+                    w2.writeheader()
+                w2.writerows(new_rows)
+        finally:
+            Path(tmp_name).unlink(missing_ok=True)
     if failed:
         raise SystemExit(f"Etap {stage}: {failed} przebiegów zakończonych błędem.")
 
-    rows = complete_rows(out, stage, tasks)
+    summarize_stage(out, grid, stage, complete_rows(out, stage, tasks))
+
+
+def summarize_stage(out: Path, grid: Grid, stage: str, rows: list[Row]) -> None:
+    """Rankingi etapu strojenia i best_config.json po etapach dogrywki."""
     if stage == "sa":
         for sel in ("random", "ucb"):
             table = ranking([r for r in rows if r["selector"] == sel])
@@ -677,15 +1086,23 @@ def run_stage(out: Path, grid: Grid, stage: str, workers: int) -> None:
         table = ranking(rows)
         write_ranking(out / f"ranking_{stage}.csv", table)
         print(f"  najlepsza konfiguracja: {table[0]['config_id']}")
+    elif stage == "race_final":
+        for sel in RACE_SELECTORS:
+            table = ranking([r for r in rows if r["selector"] == sel])
+            write_ranking(out / f"ranking_race_final_{sel}.csv", table)
+            print(f"  najlepsza dla {sel}: {table[0]['config_id']}")
     elif stage in ("sa2", "sa2final"):
         for sel in ("random", "ucb"):
             table = ranking([r for r in rows if r["selector"] == sel])
             write_ranking(out / f"ranking_{stage}_{sel}.csv", table)
             print(f"  najlepsze SA dla {sel}: {table[0]['config_id']}")
-    if stage in ("ucb2", "sa2final"):
-        chosen = (
-            best_configs(out, grid) if stage == "ucb2" else best_configs_v2(out, grid)
-        )
+    if stage in ("ucb2", "sa2final", "race_final"):
+        choose = {
+            "ucb2": best_configs,
+            "sa2final": best_configs_v2,
+            "race_final": best_configs_v4,
+        }[stage]
+        chosen = choose(out, grid)
         best = {k: asdict(v) for k, v in chosen.items()}
         (out / "best_config.json").write_text(
             json.dumps(best, indent=2), encoding="utf-8"
@@ -734,9 +1151,7 @@ def report_stage(
     blocks: dict[tuple[str, int], dict[str, Row]] = defaultdict(dict)
     for r in rows:
         blocks[(r["instance"], r["seed"])][r["selector"]] = r
-    full = [
-        b for _, b in sorted(blocks.items()) if all(s in b for s in selectors)
-    ]
+    full = [b for _, b in sorted(blocks.items()) if all(s in b for s in selectors)]
     if not full:
         return []
     ranks: dict[str, list[float]] = {s: [] for s in selectors}
@@ -804,7 +1219,9 @@ def write_report(out: Path, grid: Grid) -> None:
             print(f"  {stage}: brak wyników, pomijam")
             continue
         selectors = test_selectors(stage)
-        expected = len(selectors) * len(grid.test_instances) * len(grid.seeds_test[stage])
+        expected = (
+            len(selectors) * len(grid.test_instances) * len(grid.seeds_test[stage])
+        )
         if len(rows) < expected:
             print(f"  UWAGA: {stage} niepełny ({len(rows)}/{expected} przebiegów)")
         table.extend(report_stage(rows, stage, selectors))
@@ -830,7 +1247,9 @@ def write_report(out: Path, grid: Grid) -> None:
         writer.writerows(table)
     with (out / "test_per_instance.csv").open("w", newline="", encoding="utf-8") as f:
         writer = csv.writer(f)
-        writer.writerow(["stage", "instance", "selector", "n_runs", "n_feasible", "feasible_pct"])
+        writer.writerow(
+            ["stage", "instance", "selector", "n_runs", "n_feasible", "feasible_pct"]
+        )
         writer.writerows(per_instance)
     print("\n=== Werdykt względem punktu odniesienia (Holm, p < 0,05) ===")
     for t in table:
@@ -847,13 +1266,16 @@ def main() -> None:
         description="Strojenie SA i UCB oraz test względem random."
     )
     parser.add_argument(
-        "--stages", nargs="+", choices=STAGES + STAGES_V2 + STAGES_V3, default=STAGES
+        "--stages",
+        nargs="+",
+        choices=STAGES + STAGES_V2 + STAGES_V3 + STAGES_V4,
+        default=STAGES,
     )
     parser.add_argument(
         "--out",
         type=Path,
         default=None,
-        help="domyślnie data/results/tuning, tuning_v2 albo tuning_v3 wg rundy",
+        help="domyślnie data/results/tuning, tuning_v2, tuning_v3 albo tuning_v4",
     )
     parser.add_argument("--workers", type=int, default=os.cpu_count() or 1)
     parser.add_argument("--short", action="store_true", help="krótka próba działania")
@@ -871,6 +1293,8 @@ def main() -> None:
             continue
         if stage in REPORT_STAGES:
             write_report(args.out, grid)
+        elif stage == "race":
+            run_races(args.out, grid, args.workers)
         else:
             run_stage(args.out, grid, stage, args.workers)
     print(f"\nGotowe: {args.out}")

@@ -4,7 +4,6 @@ import math
 import random
 
 import pytest
-
 from src.acceptance import (
     AutoSAAcceptance,
     LAHCAcceptance,
@@ -239,3 +238,118 @@ class TestAutoSAReheat:
 
         assert "reheat" not in AutoSAAcceptance().name
         assert "reheat=remaining" in AutoSAAcceptance(reheat="remaining").name
+
+
+class TestLexicographicSAAcceptance:
+    def test_feasible_mode_rejects_any_hard_violation_reintroduction(self) -> None:
+        from src.acceptance import LexicographicSAAcceptance
+        from src.evaluator_ref import INFEASIBILITY_WEIGHT
+
+        c = LexicographicSAAcceptance(p0_hard=0.9, p0_soft=0.9, iteration_budget=1000)
+        c.reset(50)  # H_curr == 0, S_curr == 50
+        rng = random.Random(0)
+        for step in range(50):
+            assert c.accepts(50, INFEASIBILITY_WEIGHT + 0, rng, step) is False
+
+    def test_infeasible_mode_always_accepts_hard_reduction_even_with_higher_soft(
+        self,
+    ) -> None:
+        from src.acceptance import LexicographicSAAcceptance
+        from src.evaluator_ref import INFEASIBILITY_WEIGHT
+
+        c = LexicographicSAAcceptance(iteration_budget=1000)
+        curr = 3 * INFEASIBILITY_WEIGHT + 10
+        cand = 2 * INFEASIBILITY_WEIGHT + 5000
+        c.reset(curr)
+        assert c.accepts(curr, cand, random.Random(0), 999) is True
+
+    def test_infeasible_mode_keeps_soft_uncooled_until_first_feasible_entry(
+        self,
+    ) -> None:
+        from src.acceptance import LexicographicSAAcceptance
+        from src.evaluator_ref import INFEASIBILITY_WEIGHT
+
+        c = LexicographicSAAcceptance(iteration_budget=1000, reheat="remaining")
+        curr = 2 * INFEASIBILITY_WEIGHT + 100
+        c.reset(curr)
+        t_soft_start = c.soft_temperature_for(0)
+        # At step 600 while still infeasible: hard cooled, soft stayed at T0_soft
+        assert c.hard_temperature_for(600) < c.hard_temperature_for(0)
+        assert c.soft_temperature_for(600) == pytest.approx(t_soft_start)
+
+        # Enter feasible mode at step 600 -> soft cools over remaining 400 steps
+        c.after_step(100, 600)
+        assert c.in_feasible_mode is True
+        assert c.soft_temperature_for(601) == pytest.approx(t_soft_start)
+        assert c.soft_temperature_for(1001) == pytest.approx(0.05)
+
+    def test_calibration_samples_zero_does_not_raise(self) -> None:
+        from src.acceptance import LexicographicSAAcceptance
+
+        c = LexicographicSAAcceptance(iteration_budget=1000, calibration_samples=0)
+        c.reset(0)
+        t0_soft_before = c.soft_temperature_for(0)
+        # calibrate() must return immediately without touching instance/solution
+        c.calibrate(None, None, random.Random(0))  # type: ignore[arg-type]
+        assert c.soft_temperature_for(0) == t0_soft_before
+
+    def test_on_first_feasible_sets_soft_calibrated_flag(self) -> None:
+        from pathlib import Path
+
+        from src.acceptance import LexicographicSAAcceptance
+        from src.construct import build_initial
+        from src.evaluator_ref import INFEASIBILITY_WEIGHT
+        from src.parser import parse_archive
+
+        fixture = Path(__file__).parent / "fixtures" / "BrazilInstance1.xml"
+        instance = parse_archive(fixture.read_text(encoding="utf-8"))[0]
+        sol = build_initial(instance, random.Random(0))
+
+        c = LexicographicSAAcceptance(iteration_budget=500)
+        c.reset(2 * INFEASIBILITY_WEIGHT + 100)
+        assert not c.soft_calibrated_on_feasible
+        assert not c.in_feasible_mode
+
+        c.on_first_feasible(instance, sol, random.Random(42), 250)
+
+        assert c.soft_calibrated_on_feasible
+        assert c.in_feasible_mode
+
+    def test_reset_preserves_soft_calibrated_flag_on_perturbation_reentry(
+        self,
+    ) -> None:
+        """After perturbation (reset to infeasible), soft_calibrated_on_feasible
+        must survive so on_first_feasible() is never called a second time."""
+        from src.acceptance import LexicographicSAAcceptance
+        from src.evaluator_ref import INFEASIBILITY_WEIGHT
+
+        c = LexicographicSAAcceptance(iteration_budget=1000)
+        # Simulate having already been calibrated on feasible territory.
+        c._soft_calibrated_on_feasible = True
+        c._in_feasible_mode = True
+        # Perturbation: solver escapes to infeasible → reset().
+        c.reset(2 * INFEASIBILITY_WEIGHT + 50)
+        assert not c.in_feasible_mode
+        assert c.soft_calibrated_on_feasible  # flag preserved — no second calibration
+        # Re-entry to H=0 via after_step (lahc.py won't call on_first_feasible again).
+        c.after_step(100, 501)
+        assert c.in_feasible_mode
+        assert c.soft_calibrated_on_feasible
+
+    def test_calibration_is_deterministic_from_seed(self) -> None:
+        from pathlib import Path
+
+        from src.acceptance import LexicographicSAAcceptance
+        from src.construct import build_initial
+        from src.parser import parse_archive
+
+        fixture = Path(__file__).parent / "fixtures" / "BrazilInstance1.xml"
+        instance = parse_archive(fixture.read_text(encoding="utf-8"))[0]
+        sol = build_initial(instance, random.Random(0))
+
+        c1 = LexicographicSAAcceptance(iteration_budget=500)
+        c2 = LexicographicSAAcceptance(iteration_budget=500)
+        c1.calibrate(instance, sol, random.Random(42))
+        c2.calibrate(instance, sol, random.Random(42))
+        assert c1.hard_temperature_for(0) == c2.hard_temperature_for(0)
+        assert c1.soft_temperature_for(0) == c2.soft_temperature_for(0)

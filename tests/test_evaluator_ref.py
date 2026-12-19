@@ -1184,8 +1184,9 @@ def test_limit_workload_constraint_event_resource_falls_back_to_event_workload()
 def _workload_split_rounding_archive() -> str:
     # Event duration=2, Workload=1 (defaults through to EventResource).
     # Split into two duration-1 sub-events -> each contributes
-    # Workload(sr) = 1 * 1 / 2 = 0.5. Per-term rounding (spec) gives
-    # ceil(0.5)+ceil(0.5)=2; rounding the total once would give ceil(1.0)=1.
+    # Workload(sr) = 1 * 1 / 2 = 0.5. The spec's per-term rounding would give
+    # ceil(0.5)+ceil(0.5)=2; HSEval sums the floats to 1.0 and rounds only
+    # the deviation (KheTaskWorkload / KheLimitWorkloadMonitorDev).
     return """<HighSchoolTimetableArchive>
   <Instances>
     <Instance Id="I1">
@@ -1221,7 +1222,7 @@ def _workload_split_rounding_archive() -> str:
 </HighSchoolTimetableArchive>"""
 
 
-def test_limit_workload_constraint_rounds_each_solution_resource_before_summing():
+def test_limit_workload_constraint_sums_fractional_workloads_like_hseval():
     instance = parse_archive(_workload_split_rounding_archive())[0]
     solution = Solution(
         instance_ref=instance.id,
@@ -1233,20 +1234,16 @@ def test_limit_workload_constraint_rounds_each_solution_resource_before_summing(
     occurrences = resolve_occurrences(instance, solution)
     constraint = instance.constraints[0]
 
-    # Per-term rounding gives total workload 2 -> within [Minimum=2,
-    # Maximum=2] -> deviation 0. (Rounding the raw sum 1.0 once would also
-    # give 1 -> deviation 1 (short of Minimum=2) -- this test only proves
-    # per-term rounding lands exactly on bounds where the wrong strategy
-    # wouldn't; see the shortfall-detecting variant below for a case that
-    # actually distinguishes the two strategies by an observable difference.)
-    assert evaluate_constraint(instance, occurrences, constraint) == 0
+    # Total workload 0.5 + 0.5 = 1.0 falls short of Minimum=2 by 1. The
+    # spec's per-term rounding would have reached 2 and cost 0 -- HSEval
+    # disagrees with it on AU-BG-98 and AU-TE-99, and HSEval is the oracle.
+    assert evaluate_constraint(instance, occurrences, constraint) == 1
 
 
-def test_limit_workload_constraint_per_term_rounding_differs_from_total_rounding():
+def test_limit_workload_constraint_does_not_round_each_term():
     instance = parse_archive(_workload_split_rounding_archive())[0]
-    # Same split as above, but require exactly Minimum=Maximum=3: per-term
-    # rounding gives total=2 (short by 1); total-then-round would give
-    # ceil(0.5+0.5)=1 (short by 2). The two strategies disagree by 1.
+    # Same split as above, but require exactly Minimum=Maximum=3: the float
+    # total 1.0 is short by 2 (per-term rounding would give 2, short by 1).
     instance.constraints[0].params["Minimum"] = "3"
     instance.constraints[0].params["Maximum"] = "3"
     solution = Solution(
@@ -1259,7 +1256,7 @@ def test_limit_workload_constraint_per_term_rounding_differs_from_total_rounding
     occurrences = resolve_occurrences(instance, solution)
     constraint = instance.constraints[0]
 
-    assert evaluate_constraint(instance, occurrences, constraint) == 1
+    assert evaluate_constraint(instance, occurrences, constraint) == 2
 
 
 def _workload_archive(minimum: int, maximum: int) -> str:

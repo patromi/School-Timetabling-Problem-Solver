@@ -13,11 +13,11 @@ from src.evaluator_ref.occurrences import (
     Occurrence,
     _assigned_resource,
     _assigned_resource_ids,
-    _events_in_applies_to,
+    _event_point_counts,
     _full_span_busy_times,
     _get_current_occupancy_index,
     _occupied_time_ids,
-    _resources_in_applies_to,
+    _resource_point_counts,
 )
 from src.model import Constraint, Event, Instance
 
@@ -33,14 +33,16 @@ def _evaluate_assign_time_constraint(
     # summed *duration* of that event's unassigned sub-events (Kristiansen
     # et al. 2015, §3.2.3). An event with deviation 0 costs 0 under all
     # three cost functions and is skipped.
-    event_ids = _events_in_applies_to(instance, constraint.applies_to)
+    points = _event_point_counts(instance, constraint.applies_to)
     unassigned_duration: Counter[str] = Counter()
     for o in occurrences:
-        if o.event_ref in event_ids and o.time_ref is None:
+        if o.event_ref in points and o.time_ref is None:
             unassigned_duration[o.event_ref] += o.duration
     return sum(
-        constraint.weight * apply_cost_function(constraint.cost_function, deviation)
-        for deviation in unassigned_duration.values()
+        points[event_id]
+        * constraint.weight
+        * apply_cost_function(constraint.cost_function, deviation)
+        for event_id, deviation in unassigned_duration.items()
     )
 
 
@@ -53,7 +55,8 @@ def _evaluate_avoid_clashes_constraint(
     # start), of (count - 1).
     total = 0
     current_index = _get_current_occupancy_index()
-    for resource_id in _resources_in_applies_to(instance, constraint.applies_to):
+    points = _resource_point_counts(instance, constraint.applies_to)
+    for resource_id, times_selected in points.items():
         counter: Counter[str]
         if current_index is not None:
             counter = current_index.get(resource_id, Counter())
@@ -65,8 +68,10 @@ def _evaluate_avoid_clashes_constraint(
                 for t in _occupied_time_ids(instance, o.time_ref, o.duration):
                     counter[t] += 1
         deviation = sum(count - 1 for count in counter.values() if count > 1)
-        total += constraint.weight * apply_cost_function(
-            constraint.cost_function, deviation
+        total += (
+            times_selected
+            * constraint.weight
+            * apply_cost_function(constraint.cost_function, deviation)
         )
     return total
 
@@ -77,11 +82,12 @@ def _evaluate_assign_resource_constraint(
     # Point of application: one event resource (an event's unpreassigned
     # slot for the constraint's Role). Deviation = summed duration of that
     # event's sub-events still missing a resource for that role.
-    event_ids = _events_in_applies_to(instance, constraint.applies_to)
+    points = _event_point_counts(instance, constraint.applies_to)
     role = constraint.params.get("Role")
     total = 0
     for event in instance.events:
-        if event.id not in event_ids:
+        times_selected = points.get(event.id, 0)
+        if times_selected == 0:
             continue
         is_point_of_application = any(
             er.role == role and er.resource_ref is None for er in event.resources
@@ -93,8 +99,10 @@ def _evaluate_assign_resource_constraint(
             for o in occurrences
             if o.event_ref == event.id and _assigned_resource(o, role) is None
         )
-        total += constraint.weight * apply_cost_function(
-            constraint.cost_function, deviation
+        total += (
+            times_selected
+            * constraint.weight
+            * apply_cost_function(constraint.cost_function, deviation)
         )
     return total
 
@@ -115,12 +123,13 @@ def _evaluate_prefer_resources_constraint(
     # Point of application: one event resource (an event's slot for the
     # constraint's Role). Deviation = summed duration of sub-events whose
     # assigned resource for that role isn't among the preferred resources.
-    event_ids = _events_in_applies_to(instance, constraint.applies_to)
+    points = _event_point_counts(instance, constraint.applies_to)
     role = constraint.params.get("Role")
     preferred = _preferred_resource_ids(instance, constraint)
     total = 0
     for event in instance.events:
-        if event.id not in event_ids:
+        times_selected = points.get(event.id, 0)
+        if times_selected == 0:
             continue
         if not any(er.role == role for er in event.resources):
             continue
@@ -131,8 +140,10 @@ def _evaluate_prefer_resources_constraint(
             and _assigned_resource(o, role) is not None
             and _assigned_resource(o, role) not in preferred
         )
-        total += constraint.weight * apply_cost_function(
-            constraint.cost_function, deviation
+        total += (
+            times_selected
+            * constraint.weight
+            * apply_cost_function(constraint.cost_function, deviation)
         )
     return total
 
@@ -156,16 +167,30 @@ def _evaluate_cluster_busy_times_constraint(
     minimum = int(constraint.params.get("Minimum", 0))
     maximum = int(constraint.params.get("Maximum", 10**9))
     total = 0
-    for resource_id in _resources_in_applies_to(instance, constraint.applies_to):
+    points = _resource_point_counts(instance, constraint.applies_to)
+    for resource_id, times_selected in points.items():
         busy = _full_span_busy_times(instance, occurrences, resource_id)
         active_groups = {g for t in busy for g in _time_group_refs(instance, t)}
         deviation = _shortfall_or_excess(
             len(active_groups & target_groups), minimum, maximum
         )
-        total += constraint.weight * apply_cost_function(
-            constraint.cost_function, deviation
+        total += (
+            times_selected
+            * constraint.weight
+            * apply_cost_function(constraint.cost_function, deviation)
         )
     return total
+
+
+def _unavailable_time_ids(instance: Instance, constraint: Constraint) -> set[str]:
+    """<Times> plus every member of <TimeGroups>. KS-PR-11, GR-PA-08 and
+    GR-H1-97 give unavailable times only as groups (e.g. a whole Day); the
+    first version read <Times> alone and charged those constraints 0."""
+    ids = _referenced_ids(constraint.params.get("Times"))
+    group_ids = _referenced_ids(constraint.params.get("TimeGroups"))
+    if group_ids:
+        ids.update(t.id for t in instance.times if group_ids & set(t.group_refs))
+    return ids
 
 
 def _evaluate_avoid_unavailable_times_constraint(
@@ -174,13 +199,16 @@ def _evaluate_avoid_unavailable_times_constraint(
     # Point of application: one resource. Deviation = count of the
     # constraint's unavailable Times during which the resource attends
     # >=1 solution event (over the full span of every occurrence).
-    unavailable_times = _referenced_ids(constraint.params.get("Times"))
+    unavailable_times = _unavailable_time_ids(instance, constraint)
     total = 0
-    for resource_id in _resources_in_applies_to(instance, constraint.applies_to):
+    points = _resource_point_counts(instance, constraint.applies_to)
+    for resource_id, times_selected in points.items():
         busy_times = _full_span_busy_times(instance, occurrences, resource_id)
         deviation = len(busy_times & unavailable_times)
-        total += constraint.weight * apply_cost_function(
-            constraint.cost_function, deviation
+        total += (
+            times_selected
+            * constraint.weight
+            * apply_cost_function(constraint.cost_function, deviation)
         )
     return total
 
@@ -208,12 +236,15 @@ def _evaluate_limit_idle_times_constraint(
     minimum = int(constraint.params.get("Minimum", 0))
     maximum = int(constraint.params.get("Maximum", 10**9))
     total = 0
-    for resource_id in _resources_in_applies_to(instance, constraint.applies_to):
+    points = _resource_point_counts(instance, constraint.applies_to)
+    for resource_id, times_selected in points.items():
         busy = _full_span_busy_times(instance, occurrences, resource_id)
         idle_total = sum(_idle_count_in_group(instance, busy, g) for g in target_groups)
         deviation = _shortfall_or_excess(idle_total, minimum, maximum)
-        total += constraint.weight * apply_cost_function(
-            constraint.cost_function, deviation
+        total += (
+            times_selected
+            * constraint.weight
+            * apply_cost_function(constraint.cost_function, deviation)
         )
     return total
 
@@ -235,15 +266,18 @@ def _evaluate_limit_busy_times_constraint(
     minimum = int(constraint.params.get("Minimum", 0))
     maximum = int(constraint.params.get("Maximum", 10**9))
     total = 0
-    for resource_id in _resources_in_applies_to(instance, constraint.applies_to):
+    points = _resource_point_counts(instance, constraint.applies_to)
+    for resource_id, times_selected in points.items():
         busy = _full_span_busy_times(instance, occurrences, resource_id)
         deviation = 0
         for group_ref in target_groups:
             count = _busy_count_in_group(instance, busy, group_ref)
             if count != 0:
                 deviation += _shortfall_or_excess(count, minimum, maximum)
-        total += constraint.weight * apply_cost_function(
-            constraint.cost_function, deviation
+        total += (
+            times_selected
+            * constraint.weight
+            * apply_cost_function(constraint.cost_function, deviation)
         )
     return total
 
@@ -261,15 +295,46 @@ _EVALUATORS: dict[str, _EvaluatorFn] = {
 }
 
 
-def _event_resource_workload(event_def: Event, role: str) -> int:
+def _event_resource_workload(
+    event_def: Event, role: str, resource_ref: str | None = None
+) -> float:
     # Chain (spec, verbatim): EventResource.Workload if present, else the
     # enclosing Event's Workload if present, else the Event's Duration.
-    er = next((x for x in event_def.resources if x.role == role), None)
+    #
+    # The event resource is the one the assignment comes from: a preassigned
+    # resource matches by reference, an assigned one by its open slot's
+    # role. Matching by role alone is wrong when several preassigned
+    # resources share a role -- AU-TE-99 events list teacher, room and class
+    # all with an empty role, and the room used to inherit the teacher's
+    # Workload.
+    er = next((x for x in event_def.resources if x.resource_ref == resource_ref), None)
+    if er is None:
+        er = next(
+            (
+                x
+                for x in event_def.resources
+                if x.role == role and x.resource_ref is None
+            ),
+            None,
+        )
+    if er is None:
+        er = next((x for x in event_def.resources if x.role == role), None)
     if er is not None and er.workload is not None:
         return er.workload
     if event_def.workload is not None:
         return event_def.workload
     return event_def.duration
+
+
+def _workload_deviation(workload: float, minimum: int, maximum: int) -> int:
+    """Shortfall/excess of a float workload, as KHE computes it
+    (`KheLimitWorkloadMonitorDev`): ceil(minimum - 0.001 - workload) below
+    the minimum, ceil(workload - maximum - 0.001) above the maximum."""
+    if workload < minimum - 0.001:
+        return math.ceil(minimum - 0.001 - workload)
+    if workload > maximum + 0.001:
+        return math.ceil(workload - maximum - 0.001)
+    return 0
 
 
 def _evaluate_limit_workload_constraint(
@@ -278,25 +343,34 @@ def _evaluate_limit_workload_constraint(
     # Point of application: one resource. Deviation = shortfall/excess of
     # total assigned workload against Minimum/Maximum. Workload(sr) =
     # Duration(se) * Workload(er) / Duration(e) for each solution resource
-    # sr, EACH rounded up to an integer before being summed (spec,
-    # verbatim: "Each amount is rounded up to the next integer before
-    # being added to the sum").
+    # sr. The spec says each amount is rounded up before summing, but HSEval
+    # (KheTaskWorkload + KheLimitWorkloadMonitorDev) sums the exact floats
+    # and rounds only the deviation; we follow HSEval, which is the
+    # reference our costs must match (AU-BG-98, AU-TE-99 disagreed before).
+    # Sub-events without a time contribute nothing: KHE accumulates workload
+    # through the resource's timetable monitor, i.e. per assigned time (its
+    # assign-resource path is commented out in HSEval 2.14).
     minimum = int(constraint.params.get("Minimum", 0))
     maximum = int(constraint.params.get("Maximum", 10**9))
     events_by_id = {e.id: e for e in instance.events}
     total = 0
-    for resource_id in _resources_in_applies_to(instance, constraint.applies_to):
-        workload_sum = 0
+    points = _resource_point_counts(instance, constraint.applies_to)
+    for resource_id, times_selected in points.items():
+        workload_sum = 0.0
         for o in occurrences:
+            if o.time_ref is None:
+                continue  # HSEval counts workload only of timetabled meets
             event_def = events_by_id[o.event_ref]
             for role, assigned in o.resource_assignments:
                 if assigned != resource_id:
                     continue
-                workload = _event_resource_workload(event_def, role)
-                workload_sum += math.ceil(workload * (o.duration / event_def.duration))
-        deviation = _shortfall_or_excess(workload_sum, minimum, maximum)
-        total += constraint.weight * apply_cost_function(
-            constraint.cost_function, deviation
+                workload = _event_resource_workload(event_def, role, assigned)
+                workload_sum += workload * o.duration / event_def.duration
+        deviation = _workload_deviation(workload_sum, minimum, maximum)
+        total += (
+            times_selected
+            * constraint.weight
+            * apply_cost_function(constraint.cost_function, deviation)
         )
     return total
 
@@ -311,14 +385,15 @@ def _evaluate_split_events_constraint(
     # excess of sub-event count against Min/MaximumAmount) + (count of
     # sub-events whose duration falls outside [MinimumDuration,
     # MaximumDuration]).
-    event_ids = _events_in_applies_to(instance, constraint.applies_to)
+    points = _event_point_counts(instance, constraint.applies_to)
     min_duration = int(constraint.params.get("MinimumDuration", 0))
     max_duration = int(constraint.params.get("MaximumDuration", 10**9))
     min_amount = int(constraint.params.get("MinimumAmount", 0))
     max_amount = int(constraint.params.get("MaximumAmount", 10**9))
     total = 0
     for event in instance.events:
-        if event.id not in event_ids:
+        times_selected = points.get(event.id, 0)
+        if times_selected == 0:
             continue
         subs = [o for o in occurrences if o.event_ref == event.id]
         amount_deviation = _shortfall_or_excess(len(subs), min_amount, max_amount)
@@ -326,8 +401,10 @@ def _evaluate_split_events_constraint(
             1 for o in subs if not (min_duration <= o.duration <= max_duration)
         )
         deviation = amount_deviation + duration_deviation
-        total += constraint.weight * apply_cost_function(
-            constraint.cost_function, deviation
+        total += (
+            times_selected
+            * constraint.weight
+            * apply_cost_function(constraint.cost_function, deviation)
         )
     return total
 
@@ -340,13 +417,14 @@ def _evaluate_distribute_split_events_constraint(
 ) -> int:
     # Point of application: one instance event. Deviation = shortfall/excess
     # of (count of sub-events whose duration == Duration) against Min/Max.
-    event_ids = _events_in_applies_to(instance, constraint.applies_to)
+    points = _event_point_counts(instance, constraint.applies_to)
     target_duration = int(constraint.params["Duration"])
     minimum = int(constraint.params.get("Minimum", 0))
     maximum = int(constraint.params.get("Maximum", 10**9))
     total = 0
     for event in instance.events:
-        if event.id not in event_ids:
+        times_selected = points.get(event.id, 0)
+        if times_selected == 0:
             continue
         count = sum(
             1
@@ -354,8 +432,10 @@ def _evaluate_distribute_split_events_constraint(
             if o.event_ref == event.id and o.duration == target_duration
         )
         deviation = _shortfall_or_excess(count, minimum, maximum)
-        total += constraint.weight * apply_cost_function(
-            constraint.cost_function, deviation
+        total += (
+            times_selected
+            * constraint.weight
+            * apply_cost_function(constraint.cost_function, deviation)
         )
     return total
 
@@ -381,12 +461,13 @@ def _evaluate_prefer_times_constraint(
     # of sub-events assigned a time outside the preferred TimeGroups/Times.
     # If a `Duration` param is present, only sub-events of that exact
     # duration are considered.
-    event_ids = _events_in_applies_to(instance, constraint.applies_to)
+    points = _event_point_counts(instance, constraint.applies_to)
     preferred = _preferred_time_ids(instance, constraint)
     duration_filter = constraint.params.get("Duration")
     total = 0
     for event in instance.events:
-        if event.id not in event_ids:
+        times_selected = points.get(event.id, 0)
+        if times_selected == 0:
             continue
         subs = [o for o in occurrences if o.event_ref == event.id]
         if duration_filter is not None:
@@ -396,8 +477,10 @@ def _evaluate_prefer_times_constraint(
             for o in subs
             if o.time_ref is not None and o.time_ref not in preferred
         )
-        total += constraint.weight * apply_cost_function(
-            constraint.cost_function, deviation
+        total += (
+            times_selected
+            * constraint.weight
+            * apply_cost_function(constraint.cost_function, deviation)
         )
     return total
 

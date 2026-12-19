@@ -10,6 +10,14 @@ Called from lahc.py at the LLM stagnation point.  Responsibilities:
 
 Nothing here modifies the solver loop directly — it returns a list of newly
 added Heuristic objects; lahc.py appends them to its pool list.
+
+Where files go: with the LLM_DATA_DIR environment variable set (experiments.py
+sets it per experiment), generated code goes to $LLM_DATA_DIR/heuristics, the
+replay files to $LLM_DATA_DIR/replay and the response cache to
+$LLM_DATA_DIR/llm_cache.jsonl. Keeping them per experiment matters: replay is
+keyed by seed, instance, prompt variant and model, so a new experiment with
+the same seeds would otherwise replay the heuristics of an old one (skipping
+the effectiveness gate) instead of asking the LLM.
 """
 
 import hashlib
@@ -17,6 +25,7 @@ import json
 import os
 import random
 import time
+import traceback
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -26,9 +35,28 @@ from src.llm import replay as llm_replay
 from src.llm import validator as llm_validator
 from src.llm.prompt import VARIANT_A, Diagnostic, build
 from src.model import Instance, Solution
-from src.selectors import UCBSelector
+from src.selectors import HeuristicSelector, UCBSelector
 
 _GENERATED_DIR = Path("generated")
+
+
+def data_dir() -> Path | None:
+    """Per-experiment directory for LLM files (LLM_DATA_DIR), if set."""
+    value = os.environ.get("LLM_DATA_DIR")
+    return Path(value) if value else None
+
+
+def _generated_dir() -> Path:
+    base = data_dir()
+    return base / "heuristics" if base is not None else _GENERATED_DIR
+
+
+def _validation_seed(seed: int | None, trigger_idx: int, sample_idx: int) -> int:
+    """Seed of one candidate's validation runs. Derived from the run's seed,
+    not drawn from the solver's rng, so that whether the LLM answered, failed
+    or was replayed does not shift the solver's random stream."""
+    return ((seed or 0) * 1_000_003 + trigger_idx * 1_009 + sample_idx) % 2**31
+
 
 # Default number of candidates to request per LLM invocation.
 DEFAULT_N_CANDIDATES = 3
@@ -42,10 +70,13 @@ LLM_COOLDOWN_ITERATIONS = 200
 class GenerationStats:
     """Cumulative acceptance-rate counters (E7-T6 logging requirement)."""
 
-    total_calls: int = 0          # number of LLM invocations
-    candidates_generated: int = 0 # total raw candidates from LLM
+    total_calls: int = 0  # number of LLM invocations
+    candidates_generated: int = 0  # total raw candidates from LLM
     passed_step: list[int] = field(default_factory=lambda: [0, 0, 0, 0])
-    accepted: int = 0             # passed all 4 steps
+    accepted: int = 0  # passed all 4 steps
+    # LLM requests that returned no answer (HTTP error, timeout, empty
+    # answer); not candidates, so they do not lower the step-1 pass rate
+    llm_call_failures: int = 0
 
     def record(self, results: "list[llm_validator.ValidationResult]") -> None:
         self.total_calls += 1
@@ -75,8 +106,7 @@ class GenerationStats:
         if n == 0:
             return {}
         return {
-            f"step_{i + 1}_pass_rate": self.passed_step[i] / n
-            for i in range(4)
+            f"step_{i + 1}_pass_rate": self.passed_step[i] / n for i in range(4)
         } | {"overall_acceptance_rate": self.accepted / n}
 
 
@@ -107,17 +137,19 @@ def _save_generated(
     prompt_variant: str,
     model: str,
     elapsed_s: float,
+    context: dict[str, object] | None = None,
 ) -> Path:
-    """Persist code + JSON metadata sidecar to generated/."""
-    _GENERATED_DIR.mkdir(parents=True, exist_ok=True)
+    """Persist code + JSON metadata sidecar (see _generated_dir)."""
+    out_dir = _generated_dir()
+    out_dir.mkdir(parents=True, exist_ok=True)
     timestamp = int(time.time())
     code_hash = hashlib.sha256(code.encode()).hexdigest()[:10]
     # the pid keeps parallel runs saving the same code in the same second
     # from overwriting each other's metadata
     stem = f"{timestamp}_{os.getpid()}_{h_id}_{code_hash}"
 
-    code_path = _GENERATED_DIR / f"{stem}.py"
-    meta_path = _GENERATED_DIR / f"{stem}.json"
+    code_path = out_dir / f"{stem}.py"
+    meta_path = out_dir / f"{stem}.json"
 
     code_path.write_text(code, encoding="utf-8")
     meta: dict[str, object] = {
@@ -134,16 +166,86 @@ def _save_generated(
         "infeasibility": diagnostic.infeasibility,
         "objective": diagnostic.objective,
         "source": "llm_fresh",
+        "instance_id": diagnostic.instance.id,
+        "constraint_costs": list(diagnostic.constraint_costs),
+        **(context or {}),
     }
     meta_path.write_text(json.dumps(meta, indent=2), encoding="utf-8")
     return code_path
+
+
+def _from_replay(
+    instance: Instance,
+    solution: Solution,
+    pool: list[Heuristic],
+    seed: int,
+    trigger_idx: int,
+    prompt_variant: str,
+    model: str,
+    stats: GenerationStats,
+) -> list[Heuristic] | None:
+    """Heuristics saved for this trigger in the replay file, re-validated by
+    steps 1-3 (step 4 passed when they were generated); None when the file
+    has no entry for the trigger."""
+    entries = [
+        e
+        for e in llm_replay.load(seed, instance.id, variant=prompt_variant, model=model)
+        if e["trigger_idx"] == trigger_idx
+    ]
+    if not entries:
+        return None
+    heuristics: list[Heuristic] = []
+    results: list[llm_validator.ValidationResult] = []
+    for entry in entries:
+        # seed of the original validation (older files: candidate_idx)
+        sample_idx = int(entry.get("sample_idx", entry["candidate_idx"]))
+        result, heuristic = llm_validator.validate(
+            code=str(entry["code"]),
+            h_id=str(entry["h_id"]),
+            instance=instance,
+            solution=solution,
+            pool=pool,
+            seed=_validation_seed(seed, trigger_idx, sample_idx),
+            skip_effectiveness=True,
+            source="llm_replay",
+        )
+        results.append(result)
+        if heuristic is not None:
+            heuristics.append(heuristic)
+    stats.record(results)
+    return heuristics
+
+
+def _validate_safely(
+    code: str,
+    h_id: str,
+    instance: Instance,
+    solution: Solution,
+    pool: list[Heuristic],
+    seed: int,
+) -> tuple[llm_validator.ValidationResult, Heuristic | None]:
+    """validate(), with an unexpected exception inside it recorded as a
+    step-2 failure of the candidate instead of ending the run."""
+    try:
+        return llm_validator.validate(
+            code=code,
+            h_id=h_id,
+            instance=instance,
+            solution=solution,
+            pool=pool,
+            seed=seed,
+            source="llm_fresh",
+        )
+    except Exception:
+        error = f"validate() raised: {traceback.format_exc()[-500:]}"
+        return llm_validator.ValidationResult(False, 2, error, code), None
 
 
 def maybe_generate(
     instance: Instance,
     solution: Solution,
     pool: list[Heuristic],
-    selector: UCBSelector | None,
+    selector: HeuristicSelector | None,
     constraint_costs: tuple[int, ...],
     infeasibility: int,
     objective: int,
@@ -162,8 +264,8 @@ def maybe_generate(
 ) -> tuple[list[Heuristic], int, int]:
     """Try to generate and validate new heuristics via LLM.
 
-    When `seed` is provided, the function checks for a replay file at
-    generated/replay/seed_{seed}_{instance.id}.jsonl.  If entries exist for
+    When `seed` is provided, the function checks for a replay file (see
+    src.llm.replay; per experiment under $LLM_DATA_DIR).  If entries exist for
     the current `trigger_idx`, the saved code is re-validated (steps 1-3 only,
     skipping the effectiveness gate) and injected into the pool without calling
     the LLM.  The resulting Heuristic objects have source="llm_replay".
@@ -180,38 +282,22 @@ def maybe_generate(
     """
     if current_step - last_llm_step < LLM_COOLDOWN_ITERATIONS:
         return [], last_llm_step, trigger_idx
+    del rng  # validation seeds come from _validation_seed
+
+    def register(heuristic: Heuristic) -> None:
+        add = getattr(selector, "add_heuristic", None)
+        if callable(add):
+            add(heuristic)
 
     # --- replay path ---
     if seed is not None:
-        replay_entries = llm_replay.load(
-            seed, instance.id, variant=prompt_variant, model=model
+        replayed = _from_replay(
+            instance, solution, pool, seed, trigger_idx, prompt_variant, model, stats
         )
-        trigger_entries = [
-            e for e in replay_entries if e["trigger_idx"] == trigger_idx
-        ]
-        if trigger_entries:
-            new_heuristics: list[Heuristic] = []
-            replay_results: list[llm_validator.ValidationResult] = []
-            for entry in trigger_entries:
-                code = str(entry["code"])
-                h_id = str(entry["h_id"])
-                result, heuristic = llm_validator.validate(
-                    code=code,
-                    h_id=h_id,
-                    instance=instance,
-                    solution=solution,
-                    pool=pool,
-                    seed=rng.randint(0, 2**31),
-                    skip_effectiveness=True,
-                    source="llm_replay",
-                )
-                replay_results.append(result)
-                if heuristic is not None:
-                    new_heuristics.append(heuristic)
-                    if selector is not None:
-                        selector.add_heuristic(heuristic)
-            stats.record(replay_results)
-            return new_heuristics, current_step, trigger_idx + 1
+        if replayed is not None:
+            for replayed_h in replayed:
+                register(replayed_h)
+            return replayed, current_step, trigger_idx + 1
 
     # --- fresh LLM path ---
     diagnostic = Diagnostic(
@@ -222,7 +308,7 @@ def maybe_generate(
         constraint_costs=constraint_costs,
         stagnant_iterations=stagnant_iterations,
         pool=pool,
-        selector=selector,
+        selector=selector if isinstance(selector, UCBSelector) else None,
     )
     messages = build(diagnostic, variant=prompt_variant)
 
@@ -249,35 +335,18 @@ def maybe_generate(
             # same LLM response (e.g. cache hits) rather than wall-clock time.
             h_id = f"llm_{hashlib.sha256(code.encode()).hexdigest()[:12]}"
         except Exception as exc:
-            results.append(
-                llm_validator.ValidationResult(
-                    passed=False,
-                    step_failed=1,
-                    error=f"LLM call failed: {exc}",
-                    code="",
-                )
-            )
+            stats.llm_call_failures += 1
+            print(f"[llm] wywołanie LLM nieudane: {exc}"[:300], flush=True)
             continue
 
-        try:
-            result, heuristic = llm_validator.validate(
-                code=code,
-                h_id=h_id,
-                instance=instance,
-                solution=solution,
-                pool=pool,
-                seed=rng.randint(0, 2**31),
-                source="llm_fresh",
-            )
-        except Exception as exc:
-            import traceback
-            result = llm_validator.ValidationResult(
-                passed=False,
-                step_failed=2,
-                error=f"validate() raised: {traceback.format_exc()[:500]}",
-                code=code,
-            )
-            heuristic = None
+        result, heuristic = _validate_safely(
+            code,
+            h_id,
+            instance,
+            solution,
+            pool,
+            _validation_seed(seed, trigger_idx, sample_idx),
+        )
         results.append(result)
 
         _save_generated(
@@ -288,6 +357,14 @@ def maybe_generate(
             prompt_variant=prompt_variant,
             model=model,
             elapsed_s=llm_resp.elapsed_s,
+            context={
+                "seed": seed,
+                "trigger_idx": trigger_idx,
+                "sample_idx": sample_idx,
+                "cached_response": llm_resp.cached,
+                "completion_tokens": llm_resp.completion_tokens,
+                "diagnostic": messages[-1]["content"],
+            },
         )
 
         if heuristic is not None and heuristic.id in known_ids:
@@ -295,14 +372,14 @@ def maybe_generate(
         if heuristic is not None:
             known_ids.add(heuristic.id)
             fresh_heuristics.append(heuristic)
-            if selector is not None:
-                selector.add_heuristic(heuristic)
+            register(heuristic)
             if seed is not None:
                 llm_replay.save_entry(
                     seed=seed,
                     instance_id=instance.id,
                     trigger_idx=trigger_idx,
                     candidate_idx=candidate_idx,
+                    sample_idx=sample_idx,
                     h_id=h_id,
                     code=code,
                     variant=prompt_variant,

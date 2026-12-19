@@ -35,7 +35,6 @@ per-constraint vector against it.
 
 from collections.abc import Hashable
 from dataclasses import dataclass, field
-from math import ceil
 from typing import Any
 
 from src.cost import Cost
@@ -52,6 +51,7 @@ from src.evaluator_ref import (
     _event_group_members,
     _event_resource_workload,
     _shortfall_or_excess,
+    _workload_deviation,
     apply_cost_function,
     resolve_occurrence,
     resolve_occurrences,
@@ -59,6 +59,18 @@ from src.evaluator_ref import (
 from src.model import Instance, Solution
 
 _UNBOUNDED = 10**9
+_TOTAL_PROBES: int = 0
+
+
+def total_probes_done() -> int:
+    """Process-lifetime call counter for IncrementalEvaluator.probe().
+
+    The absolute value is not deterministic (depends on how many probes
+    were made before this call in the process lifetime).  Only the
+    per-step delta — difference between two consecutive calls — is
+    meaningful for work-scaling heuristics.
+    """
+    return _TOTAL_PROBES
 
 
 class StructuralChangeError(Exception):
@@ -310,8 +322,10 @@ class IncrementalEvaluator:
 
     def _point_cost_of(self, cp: ConstraintPoints, point: PointId) -> int:
         deviation = _DEVIATIONS[cp.constraint.type](self, cp, point)
-        return cp.constraint.weight * apply_cost_function(
-            cp.constraint.cost_function, deviation
+        return (
+            cp.multiplicity.get(point, 1)
+            * cp.constraint.weight
+            * apply_cost_function(cp.constraint.cost_function, deviation)
         )
 
     def accept(self, transaction: Transaction) -> None:
@@ -340,6 +354,8 @@ class IncrementalEvaluator:
         """Cost of `candidate`, leaving the state untouched. Falls back to a
         throwaway full evaluation if the candidate isn't structurally
         compatible."""
+        global _TOTAL_PROBES
+        _TOTAL_PROBES += 1
         try:
             transaction = self.evaluate(candidate)
         except StructuralChangeError:
@@ -438,7 +454,7 @@ def _cluster_busy_times(
 def _avoid_unavailable_times(
     ev: IncrementalEvaluator, cp: ConstraintPoints, point: PointId
 ) -> int:
-    return len(ev.busy_times(str(point)) & cp.referenced_times)
+    return len(ev.busy_times(str(point)) & cp.unavailable_times)
 
 
 def _idle_count_in_group(
@@ -484,17 +500,19 @@ def _limit_workload(
 ) -> int:
     minimum, maximum = _bounds(cp)
     resource_ref = str(point)
-    workload_sum = 0
+    workload_sum = 0.0
     for k in ev._occs_by_resource.get(resource_ref, {}):
         o = ev._occurrences[k]
+        if o.time_ref is None:
+            continue  # no time, no workload (as in evaluator_ref / HSEval)
         event_def = ev._index.events_by_id[o.event_ref]
         for role, assigned in o.resource_assignments:
             if assigned != resource_ref:
                 continue
-            workload = _event_resource_workload(event_def, role)
-            # Rounded per term before summing (spec, verbatim).
-            workload_sum += ceil(workload * (o.duration / event_def.duration))
-    return _shortfall_or_excess(workload_sum, minimum, maximum)
+            workload = _event_resource_workload(event_def, role, assigned)
+            # Exact float sum, rounded only in the deviation (as HSEval does).
+            workload_sum += workload * o.duration / event_def.duration
+    return _workload_deviation(workload_sum, minimum, maximum)
 
 
 def _split_events(
