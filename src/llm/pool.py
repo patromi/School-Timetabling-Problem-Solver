@@ -28,6 +28,7 @@ import time
 import traceback
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 from src.heuristics import Heuristic
 from src.llm import client as llm_client
@@ -183,6 +184,7 @@ def _from_replay(
     prompt_variant: str,
     model: str,
     stats: GenerationStats,
+    evaluator: Any = None,
 ) -> list[Heuristic] | None:
     """Heuristics saved for this trigger in the replay file, re-validated by
     steps 1-3 (step 4 passed when they were generated); None when the file
@@ -208,6 +210,7 @@ def _from_replay(
             seed=_validation_seed(seed, trigger_idx, sample_idx),
             skip_effectiveness=True,
             source="llm_replay",
+            evaluator=evaluator,
         )
         results.append(result)
         if heuristic is not None:
@@ -223,6 +226,7 @@ def _validate_safely(
     solution: Solution,
     pool: list[Heuristic],
     seed: int,
+    evaluator: Any = None,
 ) -> tuple[llm_validator.ValidationResult, Heuristic | None]:
     """validate(), with an unexpected exception inside it recorded as a
     step-2 failure of the candidate instead of ending the run."""
@@ -235,6 +239,7 @@ def _validate_safely(
             pool=pool,
             seed=seed,
             source="llm_fresh",
+            evaluator=evaluator,
         )
     except Exception:
         error = f"validate() raised: {traceback.format_exc()[-500:]}"
@@ -261,6 +266,7 @@ def maybe_generate(
     use_cache: bool = True,
     seed: int | None = None,
     trigger_idx: int = 0,
+    evaluator: Any = None,
 ) -> tuple[list[Heuristic], int, int]:
     """Try to generate and validate new heuristics via LLM.
 
@@ -292,7 +298,15 @@ def maybe_generate(
     # --- replay path ---
     if seed is not None:
         replayed = _from_replay(
-            instance, solution, pool, seed, trigger_idx, prompt_variant, model, stats
+            instance,
+            solution,
+            pool,
+            seed,
+            trigger_idx,
+            prompt_variant,
+            model,
+            stats,
+            evaluator=evaluator,
         )
         if replayed is not None:
             for replayed_h in replayed:
@@ -346,6 +360,7 @@ def maybe_generate(
             solution,
             pool,
             _validation_seed(seed, trigger_idx, sample_idx),
+            evaluator=evaluator,
         )
         results.append(result)
 

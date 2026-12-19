@@ -25,8 +25,8 @@ passes is returned already wrapped in the guard.
 
 import random
 from dataclasses import dataclass
+from typing import Any
 
-from src.cost import evaluate_cost
 from src.heuristics import Heuristic
 from src.llm import sandbox
 from src.llm.guard import GuardedApply, LLMHeuristicFailure, guard
@@ -61,16 +61,31 @@ def _build_heuristic(code: str, h_id: str, source: str = "llm_fresh") -> Heurist
     )
 
 
+def _make_scorer(instance: Instance, solution: Solution, evaluator: Any) -> Any:
+    eval_sol: object = getattr(evaluator, "solution", None)
+    if (
+        evaluator is not None
+        and callable(getattr(evaluator, "probe", None))
+        and eval_sol is solution
+    ):
+        return evaluator
+    from src.numba_eval import NumbaIncrementalEvaluator
+
+    return NumbaIncrementalEvaluator(instance, solution)
+
+
 def _mean_cost(
     instance: Instance,
     solution: Solution,
     heuristic: Heuristic,
     n_runs: int,
     rng: random.Random,
+    evaluator: Any = None,
 ) -> tuple[float, int]:
     """Mean cost of the heuristic's results (the input's cost when it raises
     ValueError) and how many results differ from the input."""
-    base_cost = evaluate_cost(instance, solution).as_scalar()
+    scorer = _make_scorer(instance, solution, evaluator)
+    base_cost = int(scorer.cost.as_scalar())
     base_key = sorted((se.event_ref, se.time_ref or "") for se in solution.events)
     total = 0.0
     changed = 0
@@ -82,7 +97,7 @@ def _mean_cost(
         except ValueError:
             total += base_cost
             continue
-        total += evaluate_cost(instance, candidate).as_scalar()
+        total += int(scorer.probe(candidate).as_scalar())
         key = sorted((se.event_ref, se.time_ref or "") for se in candidate.events)
         changed += key != base_key
     return total / n_runs, changed
@@ -103,6 +118,7 @@ def validate(
     seed: int = 0,
     skip_effectiveness: bool = False,
     source: str = "llm_fresh",
+    evaluator: Any = None,
 ) -> tuple[ValidationResult, Heuristic | None]:
     """Run the 4-step validation pipeline.
 
@@ -111,6 +127,8 @@ def validate(
             already passed the effectiveness gate on first run).
         source: Propagated to the Heuristic.source field ("llm_fresh" or
             "llm_replay").
+        evaluator: Optional incremental/Numba evaluator positioned on `solution`
+            for fast Step 4 scoring.
 
     Returns:
         (ValidationResult, guarded Heuristic) if all steps pass, else
@@ -133,9 +151,15 @@ def validate(
         return ValidationResult(True, None, "", code), heuristic
 
     baseline = next((h for h in pool if h.id == _EFFECTIVENESS_BASELINE_ID), None)
+    scorer = _make_scorer(instance, solution, evaluator)
     try:
         cand_avg, changed = _mean_cost(
-            instance, solution, heuristic, _EFFECTIVENESS_RUNS, random.Random(seed)
+            instance,
+            solution,
+            heuristic,
+            _EFFECTIVENESS_RUNS,
+            random.Random(seed),
+            evaluator=scorer,
         )
     except LLMHeuristicFailure as exc:
         return _fail(4, f"failed in the effectiveness runs: {exc}", code)
@@ -148,7 +172,12 @@ def validate(
         )
     if baseline is not None:
         base_avg, _ = _mean_cost(
-            instance, solution, baseline, _EFFECTIVENESS_RUNS, random.Random(seed)
+            instance,
+            solution,
+            baseline,
+            _EFFECTIVENESS_RUNS,
+            random.Random(seed),
+            evaluator=scorer,
         )
         if cand_avg > base_avg * _EFFECTIVENESS_TOLERANCE:
             return _fail(

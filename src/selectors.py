@@ -117,15 +117,23 @@ class EpsilonGreedySelector:
         if not heuristics:
             raise ValueError("Heuristic pool cannot be empty.")
 
+        q_vals = self._q_values
         for h in heuristics:
-            if h.id not in self._q_values:
-                self._q_values[h.id] = self.initial_q_map.get(h.id, 0.0)
+            if h.id not in q_vals:
+                q_vals[h.id] = self.initial_q_map.get(h.id, 0.0)
 
         if rng.random() < self.epsilon:
             return rng.choice(heuristics)
 
-        max_q = max(self._q_values[h.id] for h in heuristics)
-        best_heuristics = [h for h in heuristics if self._q_values[h.id] == max_q]
+        best_heuristics: list[Heuristic] = []
+        max_q = -math.inf
+        for h in heuristics:
+            q = q_vals[h.id]
+            if not best_heuristics or q > max_q:
+                max_q = q
+                best_heuristics = [h]
+            elif q == max_q:
+                best_heuristics.append(h)
         return rng.choice(best_heuristics)
 
     def update(
@@ -195,6 +203,8 @@ class UCBSelector:
         self._stats: dict[tuple[SolverState, str], tuple[float, float]] = {}
         # state -> total pulls in that state (sum of n across all heuristics)
         self._total_n: dict[SolverState, float] = {}
+        # Membership guard so select()/update() skip _init_heuristic() once added.
+        self._known_h_ids: set[str] = set()
 
     def snapshot(self) -> dict[str, Any]:
         """Parameters and the full statistics table, for the run log: for
@@ -235,10 +245,12 @@ class UCBSelector:
     def _init_heuristic(self, h_id: str) -> None:
         """Lazily create state slots for a heuristic with optimistic Q."""
         init_q = self.initial_q_map.get(h_id, self.initial_q)
+        stats = self._stats
         for s in self._all_states:
             key = (s, h_id)
-            if key not in self._stats:
-                self._stats[key] = (init_q, 0.0)
+            if key not in stats:
+                stats[key] = (init_q, 0.0)
+        self._known_h_ids.add(h_id)
 
     def add_heuristic(
         self, heuristic: Heuristic, initial_q: float | None = None
@@ -257,11 +269,13 @@ class UCBSelector:
         fixed = (
             initial_q if initial_q is not None else self.initial_q_map.get(heuristic.id)
         )
+        stats = self._stats
         for s in self._all_states:
             key = (s, heuristic.id)
-            if key not in self._stats:
+            if key not in stats:
                 q = fixed if fixed is not None else self._best_tried_q(s)
-                self._stats[key] = (q, 0.0)
+                stats[key] = (q, 0.0)
+        self._known_h_ids.add(heuristic.id)
 
     def _best_tried_q(self, state: SolverState) -> float:
         """Highest Q among heuristics pulled in `state`; initial_q if none."""
@@ -277,26 +291,41 @@ class UCBSelector:
         if not heuristics:
             raise ValueError("Heuristic pool cannot be empty.")
 
-        s: SolverState = self._resolve_state(state if state is not None else (0, 0))
+        s: SolverState = (
+            (state[0], 0)
+            if self.collapse_stagnation and state is not None
+            else (state if state is not None else (0, 0))
+        )
 
+        known = self._known_h_ids
         for h in heuristics:
-            self._init_heuristic(h.id)
+            if h.id not in known:
+                self._init_heuristic(h.id)
 
-        # Forced exploration: any heuristic never tried in this state goes first.
-        unpulled = [h for h in heuristics if self._stats[(s, h.id)][1] == 0.0]
-        if unpulled:
-            return rng.choice(unpulled)
-
+        stats = self._stats
         total_n = self._total_n.get(s, 0.0)
         ln_n = math.log(total_n) if total_n > 1.0 else 0.0
+        c = self.c
+        sqrt = math.sqrt
 
-        scores: dict[str, float] = {}
+        unpulled: list[Heuristic] = []
+        best: list[Heuristic] = []
+        max_score = -math.inf
+
         for h in heuristics:
-            q, n = self._stats[(s, h.id)]
-            scores[h.id] = q + self.c * math.sqrt(ln_n / n)
+            q, n = stats[(s, h.id)]
+            if n == 0.0:
+                unpulled.append(h)
+            elif not unpulled:
+                score = q + c * sqrt(ln_n / n)
+                if not best or score > max_score:
+                    max_score = score
+                    best = [h]
+                elif score == max_score:
+                    best.append(h)
 
-        max_score = max(scores.values())
-        best = [h for h in heuristics if scores[h.id] == max_score]
+        if unpulled:
+            return rng.choice(unpulled)
         return rng.choice(best)
 
     def update(
@@ -305,9 +334,15 @@ class UCBSelector:
         reward: float,
         state: SolverState | None = None,
     ) -> None:
-        s: SolverState = self._resolve_state(state if state is not None else (0, 0))
-        self._init_heuristic(heuristic.id)
-        key = (s, heuristic.id)
+        s: SolverState = (
+            (state[0], 0)
+            if self.collapse_stagnation and state is not None
+            else (state if state is not None else (0, 0))
+        )
+        h_id = heuristic.id
+        if h_id not in self._known_h_ids:
+            self._init_heuristic(h_id)
+        key = (s, h_id)
         old_q, old_n = self._stats[key]
         self._stats[key] = (
             (1.0 - self.alpha) * old_q + self.alpha * reward,

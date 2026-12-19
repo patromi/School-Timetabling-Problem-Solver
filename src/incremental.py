@@ -73,6 +73,12 @@ def total_probes_done() -> int:
     return _TOTAL_PROBES
 
 
+def record_probes(count: int = 1) -> None:
+    """Record `count` candidate probes for work-scaling (e.g. from Numba)."""
+    global _TOTAL_PROBES
+    _TOTAL_PROBES += count
+
+
 class StructuralChangeError(Exception):
     """Raised when a candidate solution cannot be reached from the current
     state by re-resolving individual entries -- a different number of
@@ -354,8 +360,7 @@ class IncrementalEvaluator:
         """Cost of `candidate`, leaving the state untouched. Falls back to a
         throwaway full evaluation if the candidate isn't structurally
         compatible."""
-        global _TOTAL_PROBES
-        _TOTAL_PROBES += 1
+        record_probes(1)
         try:
             transaction = self.evaluate(candidate)
         except StructuralChangeError:

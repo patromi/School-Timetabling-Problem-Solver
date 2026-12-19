@@ -41,6 +41,7 @@ from src.trace_collector import TraceCollector, TraceEntry, compute_features
 FULL = "full"
 INCREMENTAL = "incremental"
 VERIFY = "verify"
+NUMBA = "numba"
 
 _BEST_BONUS = 0.1
 
@@ -165,6 +166,16 @@ def _score_candidate(
         except StructuralChangeError:
             transaction = None
     if transaction is None:
+        if evaluation == NUMBA:
+            if evaluator is not None:
+                st_tx = evaluator.evaluate_structural(candidate)  # type: ignore[attr-defined]
+                return st_tx.cost.as_scalar(), st_tx
+            from src.numba_eval import NumbaIncrementalEvaluator
+
+            return (
+                NumbaIncrementalEvaluator(instance, candidate).cost.as_scalar(),
+                None,
+            )
         return evaluate_cost(instance, candidate).as_scalar(), None
 
     cost = transaction.cost.as_scalar()
@@ -221,6 +232,7 @@ def _run_llm_trigger(
         n_candidates=llm_n_candidates,
         seed=seed,
         trigger_idx=trigger_idx,
+        evaluator=evaluator,
     )
 
 
@@ -236,6 +248,7 @@ def _run_llm_operators(
     stats: RunStats,
     logger: SolveLogger | None,
     step: int,
+    evaluation: str = NUMBA,
 ) -> tuple[Solution, int, Solution, int]:
     """Try each LLM move operator in turn; keep a candidate only if it
     improves the current solution (each operator sees the previous one's
@@ -252,17 +265,42 @@ def _run_llm_operators(
         started = time.monotonic()
         error = ""
         c_cost: int | None = None
+        tx: Transaction | None = None
         try:
-            candidate = op.apply(current, instance, rng)
+            if evaluator is not None and op.apply_with_evaluator is not None:
+                candidate = op.apply_with_evaluator(current, instance, rng, evaluator)
+            else:
+                candidate = op.apply(current, instance, rng)
             error = structure_error(instance, current, candidate) or ""
             if not error:
-                c_cost = evaluate_cost(instance, candidate).as_scalar()
+                if evaluator is not None:
+                    try:
+                        tx = evaluator.evaluate(candidate)
+                        c_cost = tx.cost.as_scalar()
+                    except StructuralChangeError:
+                        tx = None
+                        if evaluation == NUMBA:
+                            tx = evaluator.evaluate_structural(candidate)  # type: ignore[attr-defined]
+                            assert tx is not None
+                            c_cost = tx.cost.as_scalar()
+                        else:
+                            c_cost = evaluate_cost(instance, candidate).as_scalar()
+                elif evaluation == NUMBA:
+                    from src.numba_eval import NumbaIncrementalEvaluator
+
+                    c_cost = NumbaIncrementalEvaluator(
+                        instance, candidate
+                    ).cost.as_scalar()
+                else:
+                    c_cost = evaluate_cost(instance, candidate).as_scalar()
         except NothingToRepair:
             continue  # feasible: the operator made no LLM call
         except Exception as exc:  # LLM call or parsing failed
             error = f"{type(exc).__name__}: {exc}"[:300]
         stats.llm_op_calls += 1
         improved = c_cost is not None and c_cost < current_cost
+        if tx is not None or improved:
+            _finish(evaluator, tx, improved, candidate)
         if error:
             stats.llm_op_failures += 1
         if logger is not None:
@@ -278,8 +316,6 @@ def _run_llm_operators(
         if improved and c_cost is not None:
             stats.llm_op_improved += 1
             current, current_cost = candidate, c_cost
-            if evaluator is not None:
-                evaluator.rebuild(current)
             if c_cost < best_cost:
                 best, best_cost = current, c_cost
     return current, current_cost, best, best_cost
@@ -316,7 +352,7 @@ def run_lahc(  # noqa: C901 — solver loop; complexity is inherent to the algor
     on_progress: Callable[[int, int], None] | None = None,
     progress_every: int = 1000,
     progress_seconds: float = 2.0,
-    evaluation: str = INCREMENTAL,
+    evaluation: str = NUMBA,
     verify_every: int = 1,
     logger: SolveLogger | None = None,
     acceptance: AcceptanceCriterion | None = None,
@@ -351,13 +387,13 @@ def run_lahc(  # noqa: C901 — solver loop; complexity is inherent to the algor
     best_cost)` whenever `progress_every` completed iterations have passed
     OR at least `progress_seconds` have elapsed since the last call.
 
-    `evaluation` selects how candidates are costed: INCREMENTAL keeps one
-    IncrementalEvaluator and applies/undoes each candidate against it, FULL
-    re-evaluates every candidate from scratch, and VERIFY does both and
-    fails loudly if they ever disagree (diagnostic; slower than FULL by
-    construction). All three explore the same trajectory for a given seed --
-    the search draws from `rng` identically regardless of how costs are
-    obtained.
+    `evaluation` selects how candidates are costed: NUMBA (default) keeps a
+    NumbaIncrementalEvaluator backed by JIT-compiled kernels, INCREMENTAL keeps
+    a pure-Python IncrementalEvaluator, FULL re-evaluates every candidate from
+    scratch, and VERIFY does both and fails loudly if they ever disagree
+    (diagnostic; slower than FULL by construction). All modes explore the same
+    trajectory for a given seed -- the search draws from `rng` identically
+    regardless of how costs are obtained.
 
     `idle_limit` is the number of iterations without a new best solution
     after which the solver perturbs the best solution; it also sets the
@@ -419,7 +455,7 @@ def run_lahc(  # noqa: C901 — solver loop; complexity is inherent to the algor
     LLM time is reported separately in `stats.llm_s`, as the project spec
     requires.
     """
-    if evaluation not in (FULL, INCREMENTAL, VERIFY):
+    if evaluation not in (FULL, INCREMENTAL, VERIFY, NUMBA):
         raise ValueError(f"unknown evaluation mode: {evaluation!r}")
 
     # Copy so LLM-generated heuristics can be appended without mutating
@@ -455,7 +491,15 @@ def run_lahc(  # noqa: C901 — solver loop; complexity is inherent to the algor
         acceptance if acceptance is not None else SimulatedAnnealingAcceptance()
     )
 
-    evaluator = None if evaluation == FULL else IncrementalEvaluator(instance, initial)
+    evaluator: Any
+    if evaluation == FULL:
+        evaluator = None
+    elif evaluation == NUMBA:
+        from src.numba_eval import NumbaIncrementalEvaluator
+
+        evaluator = NumbaIncrementalEvaluator(instance, initial)
+    else:
+        evaluator = IncrementalEvaluator(instance, initial)
     current = initial
     current_cost = (
         evaluator.cost if evaluator is not None else evaluate_cost(instance, current)
@@ -655,6 +699,7 @@ def run_lahc(  # noqa: C901 — solver loop; complexity is inherent to the algor
                     run_stats,
                     logger,
                     step,
+                    evaluation=evaluation,
                 )
                 if best_cost < prev_best:
                     stagnant_iterations = 0

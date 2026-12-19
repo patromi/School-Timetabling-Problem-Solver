@@ -1,11 +1,14 @@
 import random
 from collections.abc import Callable
 from dataclasses import dataclass, replace
+from functools import cache
 
 from src.construct import _split_duration_bounds, linked_event_groups
 from src.evaluator_ref import (
+    _INSTANCE_REGISTRY,
     _assigned_resource_ids,
     _events_in_applies_to,
+    _register_instance,
     _resources_in_applies_to,
     evaluate_constraint,
     resolve_occurrence,
@@ -103,6 +106,18 @@ def _best_time_for_event(
     # --strict, and turns a latent None into a clear error instead of a
     # TypeError inside valid_start_time_ids if it's ever violated.
     assert event.duration is not None, f"event {event.event_ref!r} has no duration"
+
+    scorer = (
+        evaluator if evaluator is not None else IncrementalEvaluator(instance, solution)
+    )
+    probe_valid_fn = getattr(scorer, "probe_best_time_from_valid", None)
+    scorer_sol: object = getattr(scorer, "solution", None)
+    if callable(probe_valid_fn) and scorer_sol is solution:
+        best_time: str = probe_valid_fn(index, rng, max_probe)
+        new_events = list(solution.events)
+        new_events[index] = replace(event, time_ref=best_time)
+        return replace(solution, events=new_events)
+
     candidates = list(valid_start_time_ids(instance, event.duration))
     if not candidates:
         raise ValueError(f"event {event.event_ref!r} has no valid start time")
@@ -110,9 +125,12 @@ def _best_time_for_event(
     if max_probe is not None and rng is not None and len(candidates) > max_probe:
         candidates = rng.sample(candidates, max_probe)
 
-    scorer = (
-        evaluator if evaluator is not None else IncrementalEvaluator(instance, solution)
-    )
+    probe_best_time = getattr(scorer, "probe_best_time", None)
+    if callable(probe_best_time):
+        best_time = probe_best_time(index, candidates)
+        new_events = list(solution.events)
+        new_events[index] = replace(event, time_ref=best_time)
+        return replace(solution, events=new_events)
     best_solution: Solution | None = None
     best_cost: int | None = None
     for time_ref in candidates:
@@ -191,8 +209,8 @@ def kempe_chain(solution: Solution, instance: Instance, rng: random.Random) -> S
 def large_perturbation(
     solution: Solution, instance: Instance, rng: random.Random
 ) -> Solution:
-    """Thin wrapper around moves.large_perturbation_move, adapted to the
-    pool's apply(solution, instance, rng) argument order. Raises
+    """Thin wrapper around moves.large_perturbation_move, adapted to the pool's
+    apply(solution, instance, rng) argument order. Raises
     ValueError (via large_perturbation_move) if the solution has no
     movable event to perturb, or a chosen event has no valid start time."""
     return large_perturbation_move(instance, solution, rng)
@@ -201,8 +219,8 @@ def large_perturbation(
 def small_perturbation(
     solution: Solution, instance: Instance, rng: random.Random
 ) -> Solution:
-    """Thin wrapper around moves.small_perturbation_move, adapted to the
-    pool's apply(solution, instance, rng) argument order."""
+    """Thin wrapper around moves.small_perturbation_move, adapted to the pool's
+    apply(solution, instance, rng) argument order."""
     return small_perturbation_move(instance, solution, rng)
 
 
@@ -224,7 +242,24 @@ def ruin_and_recreate(
     reassigning each to a uniformly random valid time, then "recreates"
     them one at a time in random order, each landing on whichever valid
     time currently minimizes total_cost given everything already rebuilt
-    (the same greedy step _best_time_for_event uses for move_best)."""
+    (the same greedy step _best_time_for_event uses for move_best). Reaches
+    further in one call than a single move_random/move_best step -- a
+    stronger perturbation meant to help LAHC escape plateaus a one-event
+    move can't -- at the cost of being far more expensive per call (O(k)
+    full evaluations across every valid time, for each of k ruined
+    events)."""
+    fast_ruin = getattr(evaluator, "ruin_and_recreate_solution", None)
+    eval_sol: object = getattr(evaluator, "solution", None)
+    if callable(fast_ruin) and eval_sol is solution:
+        result: Solution = fast_ruin(
+            solution,
+            rng,
+            max_probe,
+            _RUIN_FRACTION,
+            _RUIN_MIN_EVENTS,
+            _RUIN_MAX_EVENTS,
+        )
+        return result
     movable = [
         i
         for i, se in enumerate(solution.events)
@@ -251,6 +286,16 @@ def ruin_and_recreate(
 
     recreate_order = list(ruined_indices)
     rng.shuffle(recreate_order)
+    clone_fn = getattr(evaluator, "clone", None)
+    if callable(clone_fn):
+        local_evaluator = clone_fn()
+        local_evaluator.commit(current)
+        for i in recreate_order:
+            current = _best_time_for_event(
+                instance, current, i, local_evaluator, rng=rng, max_probe=max_probe
+            )
+            local_evaluator.commit(current)
+        return current
     if evaluator is None:
         local_eval = IncrementalEvaluator(instance, current)
         for i in recreate_order:
@@ -292,6 +337,11 @@ def _movable_violating_indices(
     An `evaluator` positioned on `solution` supplies the per-constraint
     costs it already tracks, so no separate evaluation pass is needed. The
     resulting set of candidate events is the same either way."""
+    movable_fn = getattr(evaluator, "movable_violating_indices", None)
+    if callable(movable_fn):
+        result: list[int] = movable_fn()
+        return result
+
     if evaluator is not None:
         occurrences = evaluator.occurrences
         constraint_costs = evaluator.constraint_costs()
@@ -418,6 +468,12 @@ def _cheapest_time(
     scorer = (
         evaluator if evaluator is not None else IncrementalEvaluator(instance, solution)
     )
+    probe_best_time = getattr(scorer, "probe_best_time", None)
+    if callable(probe_best_time):
+        best_time = probe_best_time(index, times)
+        new_events = list(solution.events)
+        new_events[index] = replace(event, time_ref=best_time)
+        return replace(solution, events=new_events)
     best_solution: Solution | None = None
     best_cost: int | None = None
     for time_ref in times:
@@ -431,7 +487,7 @@ def _cheapest_time(
     return best_solution
 
 
-def repair_clash(
+def repair_clash(  # noqa: C901
     solution: Solution,
     instance: Instance,
     rng: random.Random,
@@ -453,6 +509,45 @@ def repair_clash(
 
     Raises ValueError if no Required AvoidClashesConstraint exists or no
     movable event takes part in a clash."""
+    clashing_fn = getattr(evaluator, "clashing_solution_indices", None)
+    repair_clash_fn = getattr(evaluator, "repair_clash_best_time", None)
+    has_watched_fn = getattr(evaluator, "has_watched_resources", None)
+    eval_sol: object = getattr(evaluator, "solution", None)
+    if (
+        callable(clashing_fn)
+        and callable(repair_clash_fn)
+        and callable(has_watched_fn)
+        and eval_sol is solution
+    ):
+        if not has_watched_fn():
+            raise ValueError("the instance has no Required AvoidClashesConstraint")
+        clashing: list[int] = clashing_fn()
+        if not clashing:
+            raise ValueError("no movable event takes part in a clash")
+        index: int = rng.choice(clashing)
+        best_time: str = repair_clash_fn(index, rng, max_probe)
+        new_events = list(solution.events)
+        new_events[index] = replace(new_events[index], time_ref=best_time)
+        return replace(solution, events=new_events)
+
+    min_clash_fn = getattr(evaluator, "min_clash_time_ids", None)
+    if callable(clashing_fn) and callable(min_clash_fn) and callable(has_watched_fn):
+        if not has_watched_fn():
+            raise ValueError("the instance has no Required AvoidClashesConstraint")
+        clashing = clashing_fn()
+        if not clashing:
+            raise ValueError("no movable event takes part in a clash")
+        index = rng.choice(clashing)
+        event = solution.events[index]
+        assert event.duration is not None
+        candidates = list(valid_start_time_ids(instance, event.duration))
+        if not candidates:
+            raise ValueError(f"event {event.event_ref!r} has no valid start time")
+        best_times = min_clash_fn(index, candidates)
+        if max_probe is not None and len(best_times) > max_probe:
+            best_times = rng.sample(best_times, max_probe)
+        return _cheapest_time(instance, solution, index, best_times, evaluator)
+
     table = _ClashTable(instance, solution)
     if not table.watched:
         raise ValueError("the instance has no Required AvoidClashesConstraint")
@@ -559,6 +654,14 @@ def _best_common_start(
     scorer = (
         evaluator if evaluator is not None else IncrementalEvaluator(instance, solution)
     )
+    probe_common = getattr(scorer, "probe_best_common_start", None)
+    scorer_sol: object = getattr(scorer, "solution", None)
+    if callable(probe_common) and scorer_sol is solution:
+        best_time: str = probe_common(indices, candidates)
+        new_events = list(solution.events)
+        for i in indices:
+            new_events[i] = replace(new_events[i], time_ref=best_time)
+        return replace(solution, events=new_events)
     best_solution: Solution | None = None
     best_cost: int | None = None
     for time_ref in candidates:
@@ -573,16 +676,33 @@ def _best_common_start(
     return best_solution
 
 
+@cache
+def _linked_group_by_event_cached(
+    instance_key: int,
+) -> dict[str, frozenset[str]]:
+    instance = _INSTANCE_REGISTRY[instance_key]
+    groups = linked_event_groups(instance)
+    if not groups:
+        return {}
+    by_ev: dict[str, frozenset[str]] = {}
+    for g in groups:
+        fg = frozenset(g)
+        for ev_ref in g:
+            if ev_ref not in by_ev:
+                by_ev[ev_ref] = fg
+    return by_ev
+
+
 def _aligned_partners(instance: Instance, solution: Solution, index: int) -> list[int]:
     """Pieces of the events linked to solution.events[index] (same
     LinkEvents group) that start at its time with its duration -- the pieces
     a move of this one would otherwise pull out of line. Empty for an event
     in no linked group, and so on every instance without LinkEvents."""
-    groups = linked_event_groups(instance)
-    if not groups:
+    by_ev = _linked_group_by_event_cached(_register_instance(instance))
+    if not by_ev:
         return []
     piece = solution.events[index]
-    group = next((g for g in groups if piece.event_ref in g), None)
+    group = by_ev.get(piece.event_ref)
     if group is None:
         return []
     taken: set[str] = {piece.event_ref}

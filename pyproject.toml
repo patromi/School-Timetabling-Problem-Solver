@@ -11,6 +11,7 @@ dependencies = [
     "lxml>=5.2",
     "scipy>=1.18.1",
     "httpx>=0.27",
+    "numba>=0.68.1",
 ]
 
 [dependency-groups]
