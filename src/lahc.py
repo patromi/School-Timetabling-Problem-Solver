@@ -248,7 +248,7 @@ def _run_llm_operators(
     stats: RunStats,
     logger: SolveLogger | None,
     step: int,
-    evaluation: str = INCREMENTAL,
+    evaluation: str = NUMBA,
 ) -> tuple[Solution, int, Solution, int]:
     """Try each LLM move operator in turn; keep a candidate only if it
     improves the current solution (each operator sees the previous one's
@@ -352,7 +352,7 @@ def run_lahc(  # noqa: C901 — solver loop; complexity is inherent to the algor
     on_progress: Callable[[int, int], None] | None = None,
     progress_every: int = 1000,
     progress_seconds: float = 2.0,
-    evaluation: str = INCREMENTAL,
+    evaluation: str = NUMBA,
     verify_every: int = 1,
     logger: SolveLogger | None = None,
     acceptance: AcceptanceCriterion | None = None,
@@ -387,13 +387,13 @@ def run_lahc(  # noqa: C901 — solver loop; complexity is inherent to the algor
     best_cost)` whenever `progress_every` completed iterations have passed
     OR at least `progress_seconds` have elapsed since the last call.
 
-    `evaluation` selects how candidates are costed: INCREMENTAL keeps one
-    IncrementalEvaluator and applies/undoes each candidate against it, FULL
-    re-evaluates every candidate from scratch, and VERIFY does both and
-    fails loudly if they ever disagree (diagnostic; slower than FULL by
-    construction). All three explore the same trajectory for a given seed --
-    the search draws from `rng` identically regardless of how costs are
-    obtained.
+    `evaluation` selects how candidates are costed: NUMBA (default) keeps a
+    NumbaIncrementalEvaluator backed by JIT-compiled kernels, INCREMENTAL keeps
+    a pure-Python IncrementalEvaluator, FULL re-evaluates every candidate from
+    scratch, and VERIFY does both and fails loudly if they ever disagree
+    (diagnostic; slower than FULL by construction). All modes explore the same
+    trajectory for a given seed -- the search draws from `rng` identically
+    regardless of how costs are obtained.
 
     `idle_limit` is the number of iterations without a new best solution
     after which the solver perturbs the best solution; it also sets the
