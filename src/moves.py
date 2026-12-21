@@ -938,6 +938,25 @@ class _KempeScratch:
         self.q_side: NDArray[np.int8] = np.empty(0, dtype=np.int8)
         self.out_side1: NDArray[np.int32] = np.empty(0, dtype=np.int32)
         self.out_side2: NDArray[np.int32] = np.empty(0, dtype=np.int32)
+        # What the se_* rows describe: row i encodes exactly the object
+        # encoded[i], for the instance of encoded_for. A move shares every
+        # solution event it does not change, so on the next call an identity
+        # check is enough to keep the row; holding the object also keeps its
+        # id from being reused. None = the row has to be written again.
+        self.encoded: list[SolutionEvent | None] = []
+        self.encoded_for: _KempeInstanceData | None = None
+
+    def encoded_rows(
+        self, static: _KempeInstanceData, n_se: int
+    ) -> list[SolutionEvent | None]:
+        """`encoded`, emptied if it belongs to another instance and at least
+        `n_se` long. Call after `ensure`, which drops it with the arrays."""
+        if self.encoded_for is not static:
+            self.encoded = []
+            self.encoded_for = static
+        if len(self.encoded) < n_se:
+            self.encoded += [None] * (n_se - len(self.encoded))
+        return self.encoded
 
     def ensure(self, n_se: int, n_times: int, n_words: int, total_occ: int) -> None:
         if n_se > self.cap_se or n_words > self.cap_words:
@@ -963,6 +982,7 @@ class _KempeScratch:
             self.out_side2 = np.empty(cap_se, dtype=np.int32)
             self.cap_se = cap_se
             self.cap_words = cap_w
+            self.encoded = []
         if n_times > self.cap_times:
             cap_t = max(n_times, self.cap_times, 1)
             self.slot_counts = np.empty(cap_t, dtype=np.int32)
@@ -1030,6 +1050,9 @@ def _trace_with_width_fallback_fast(
     *,
     respect_preferred: bool,
 ) -> tuple[bool, int, int, bool, int]:
+    """(ok, n1, n2, blocked, stamp) of the chain. Both callers discard a
+    blocked chain, so tracing stops at the first obstacle: when `blocked` is
+    true, the sides are incomplete."""
     d0 = int(scratch.se_dur[seed_i])
     st = _next_stamp(scratch)
     ok, n1, n2, blocked = _kempe_trace_chain_njit(
@@ -1060,6 +1083,7 @@ def _trace_with_width_fallback_fast(
         scratch.q_side,
         scratch.out_side1,
         scratch.out_side2,
+        True,
     )
     if ok and blocked and d0 == 1:
         st2 = _next_stamp(scratch)
@@ -1091,6 +1115,7 @@ def _trace_with_width_fallback_fast(
             scratch.q_side,
             scratch.out_side1,
             scratch.out_side2,
+            True,
         )
         if ok2 and not w_blocked:
             return True, w_n1, w_n2, False, st2
@@ -1274,6 +1299,7 @@ def _pick_general_kempe_fast(
                 scratch.q_side,
                 scratch.out_side1,
                 scratch.out_side2,
+                False,
             )
             if ok_r and r_n1 + r_n2 >= 2:
                 fallback = (
@@ -1326,6 +1352,7 @@ def _pick_general_kempe_fast(
                 scratch.q_side,
                 scratch.out_side1,
                 scratch.out_side2,
+                False,
             )
             if ok_s and s_n1 + s_n2 >= 2:
                 return _apply_kempe_arrays(
@@ -1369,8 +1396,14 @@ def _kempe_chain_fast(
     se_has_extra = scratch.se_has_extra_res
     se_res_masks = scratch.se_res_masks
     fixed_res_masks: NDArray[np.uint64] | None = None
+    encoded = scratch.encoded_rows(static, n_se)
 
     for i, se in enumerate(solution.events):
+        if encoded[i] is se:
+            continue
+        # Marked as written only at the end: an event at a preassigned time
+        # adds to fixed_res_masks, so it has to be read on every call.
+        encoded[i] = None
         ev_i = ev_map[se.event_ref]
         se_ev_idx[i] = ev_i
         t_ref = se.time_ref
@@ -1407,6 +1440,7 @@ def _kempe_chain_fast(
                 se_res_masks[i, r_i >> 6] |= np.uint64(1) << np.uint64(r_i & 63)
         else:
             se_has_extra[i] = 0
+        encoded[i] = se
 
     if fixed_res_masks is None:
         fixed_res_masks = static.base_fixed_res_masks

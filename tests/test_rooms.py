@@ -6,6 +6,7 @@ from functools import cache
 from pathlib import Path
 
 import pytest
+from src import moves
 from src.construct import build_greedy, build_initial
 from src.evaluator_ref import evaluate_constraint_costs, evaluate_cost_components
 from src.heuristics import MANUAL_HEURISTICS
@@ -22,7 +23,7 @@ from src.model import (
     SolutionEventResource,
     Time,
 )
-from src.moves import split_resize_move
+from src.moves import kempe_chain_move, split_resize_move
 from src.numba_eval import NumbaIncrementalEvaluator
 from src.parser import parse_archive
 from src.rooms import has_free_resources, match_resources, repair_resource
@@ -206,6 +207,46 @@ def test_resplitting_an_event_keeps_its_room() -> None:
     for _ in range(100):
         solution = split_resize_move(instance, solution, rng)
     assert all(e.resources for e in solution.events if e.event_ref in with_room)
+
+
+@pytest.mark.parametrize("instance_id", ["NL-KP-05", "GR-P3-10"])
+def test_kempe_chain_does_not_depend_on_what_it_remembers(instance_id: str) -> None:
+    """kempe_chain keeps its encoded plan between calls. Along a walk mixed
+    with moves that change rooms and split events, it must give the plan that
+    a fresh scratch gives, and the one of the pure Python reference."""
+    instance = _archive()[instance_id]
+    other = _archive()["BR-SA-00"]
+    other_plan = build_greedy(other, random.Random(0))
+    solution = build_greedy(instance, random.Random(0))
+    rng = random.Random(4)
+    for step in range(60):
+        seed = rng.randrange(10**9)
+        warm = kempe_chain_move(instance, solution, random.Random(seed))
+        if step % 6 == 0:
+            remembered = moves._KEMPE_TLS.scratch
+            moves._KEMPE_TLS.scratch = moves._KempeScratch()
+            fresh = kempe_chain_move(instance, solution, random.Random(seed))
+            moves._KEMPE_TLS.scratch = remembered
+            assert warm == fresh
+        if step % 20 == 0:
+            assert warm == _python_kempe(instance, solution, random.Random(seed))
+            kempe_chain_move(other, other_plan, random.Random(seed))
+        solution = warm
+        if step % 3 == 0:
+            solution = split_resize_move(instance, solution, rng)
+        if step % 3 == 1 and has_free_resources(instance):
+            solution = moves.resource_reassign_move(instance, solution, rng)
+
+
+def _python_kempe(
+    instance: Instance, solution: Solution, rng: random.Random
+) -> Solution:
+    board = moves._build_kempe_board(instance, solution)
+    if board.violating_seeds and rng.random() < moves._DEFECT_KEMPE_PROBABILITY:
+        repaired = moves._pick_defect_kempe_chain(board, rng)
+        if repaired is not None:
+            return repaired
+    return moves._pick_general_kempe_chain(board, rng)
 
 
 def test_repair_resource_joins_the_pool_only_where_rooms_are_free() -> None:

@@ -3587,7 +3587,12 @@ def _kempe_trace_chain_njit(  # noqa: C901
     q_side: NDArray[np.int8],
     out_side1: NDArray[np.int32],
     out_side2: NDArray[np.int32],
+    stop_if_blocked: bool,
 ) -> tuple[bool, int, int, bool]:
+    # With `stop_if_blocked` the trace ends at the first obstacle: for a
+    # caller that throws blocked chains away the rest is wasted work, and on
+    # NL-KP-05 (~14 resources per lesson) nearly every chain is blocked. The
+    # partial sides of such a chain must not be used.
     if pos1 + width > n_times or pos2 + width > n_times:
         return False, 0, 0, False
     if not (pos1 + width <= pos2 or pos2 + width <= pos1):
@@ -3617,6 +3622,8 @@ def _kempe_trace_chain_njit(  # noqa: C901
     blocked = False
 
     while q_head < q_tail:
+        if blocked and stop_if_blocked:
+            return True, n1, n2, True
         u = q_idx[q_head]
         side = q_side[q_head]
         q_head += 1
@@ -3688,6 +3695,8 @@ def _kempe_trace_chain_njit(  # noqa: C901
                     if (se_res_masks[u, w] & fixed_res_masks[p, w]) != 0:
                         blocked = True
                         break
+                if blocked and stop_if_blocked:
+                    return True, n1, n2, True
                 for idx_s in range(slot_offsets[p], slot_offsets[p + 1]):
                     v = slot_flat[idx_s]
                     if side_stamp[v] == opp_tag or se_has_res[v] == 0:
