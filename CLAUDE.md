@@ -258,6 +258,14 @@ Pracuj etapami. Przed rozpoczęciem etapu przedstaw krótki plan plików i inter
 > (`verify_evaluator_hseval.py`, plany z `--save-xml`: `verify_saved_xml.py`). LNS random jest 12–14×
 > szybszy, a przebiegi odtwarzają job 1208098. Pierwsze uruchomienie kompiluje kod (cache na dysku).
 
+> **Przydział sal (21.12.2026, issue #107, `src/rooms.py`) — rozszerzenie zakresu za zgodą autora.**
+> Dotyczy instancji z wolnymi slotami zasobów bez `AvoidSplitAssignments` (m.in. NL-KP-03/05/09).
+> `build_greedy` na końcu dopasowuje sale do wybranych czasów (`match_resources`, ścieżki powiększające,
+> z uwzględnieniem twardych `PreferResources` i `AvoidUnavailableTimes`), a heurystyka `repair_resource`
+> naprawia jedną lekcję ze złą, zajętą lub niedostępną salą. Żadna z 13 instancji z zakresu nie ma
+> wolnych slotów, więc ich pula, start i wyniki są bez zmian. `split_resize` zachowuje salę lekcji
+> (wcześniej ją gubił, a żaden ruch jej nie przywracał).
+
 Obecnie zaimplementowany pipeline to construct + Late Acceptance Hill Climbing (LAHC), czyli **etap
 przejściowy sprzed powyższej specyfikacji** — nie ma jeszcze selektora RL (Etap 6) ani generatora LLM
 (Etap 7); akceptacja kandydatów działa wg reguły LAHC (Burke & Bykov), nie symulowanego wyżarzania z

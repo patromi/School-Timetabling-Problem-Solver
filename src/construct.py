@@ -17,6 +17,7 @@ from src.model import (
     SolutionEvent,
     SolutionEventResource,
 )
+from src.rooms import match_resources
 
 
 def _split_duration_bounds(instance: Instance, event: Event) -> tuple[int, int]:
@@ -297,6 +298,10 @@ def build_greedy(instance: Instance, rng: random.Random) -> Solution:
     Events with a preassigned time are in the occupancy table from the
     start, since they block their slots for everyone else.
 
+    Free resource slots (NL-KP-*: rooms) are then matched to the chosen times
+    (src.rooms.match_resources); where every resource is preassigned that
+    step changes nothing.
+
     Only clashes guide the choice: diagnostics on the in-scope instances
     show AvoidClashesConstraint as the dominant hard violation, and every
     other constraint is left to local search."""
@@ -354,7 +359,7 @@ def build_greedy(instance: Instance, rng: random.Random) -> Solution:
             assert time_ref is not None
             book(piece_resources, time_ref, duration)
 
-    return replace(base, events=events)
+    return match_resources(instance, replace(base, events=events))
 
 
 def _book(

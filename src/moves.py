@@ -1580,12 +1580,21 @@ def split_resize_move(
     new_durations = _split_durations(event_def.duration, min_d, new_max_d)
 
     all_times = data.all_time_ids
+    # Every new piece keeps the event's assigned resources (NL-KP-*: its
+    # room). Without them the slot stays empty for good: no other move fills
+    # a missing resource, only replaces one.
+    resources = groups[event_ref][0].resources
     new_pieces: list[SolutionEvent] = []
     for dur in new_durations:
         cands = valid_start_time_ids(instance, dur)
         time_ref = rng.choice(cands) if cands else rng.choice(all_times)
         new_pieces.append(
-            SolutionEvent(event_ref=event_ref, time_ref=time_ref, duration=dur)
+            SolutionEvent(
+                event_ref=event_ref,
+                time_ref=time_ref,
+                duration=dur,
+                resources=[replace(r) for r in resources],
+            )
         )
 
     kept = [se for se in solution.events if se.event_ref != event_ref]

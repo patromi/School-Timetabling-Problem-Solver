@@ -27,6 +27,7 @@ from src.moves import (
     time_reassign_move,
     time_swap_move,
 )
+from src.rooms import has_free_resources, repair_resource
 
 
 @dataclass(frozen=True)
@@ -803,6 +804,14 @@ MANUAL_HEURISTICS: list[Heuristic] = [
         protected=True,
         apply=resource_reassign,
         incremental_safe=True,
+    ),
+    Heuristic(
+        id="repair_resource",
+        name="Give a badly placed event a suitable, free room",
+        protected=True,
+        apply=repair_resource,
+        incremental_safe=True,
+        applicable=has_free_resources,
     ),
     Heuristic(
         id="kempe_chain",
