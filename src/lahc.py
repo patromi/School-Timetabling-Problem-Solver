@@ -99,6 +99,35 @@ _LLM_TRIGGER_MULTIPLIER = 3
 # calls almost evenly (all Q close), so a useless heuristic would otherwise
 # keep about 1/|pool| of the budget until the end (07.12.2026).
 LLM_PRUNE_CALLS = 300
+# The LLM is not called when less than this fraction of the budget
+# (iterations or seconds) is left: generating takes minutes and a heuristic
+# that joins at the very end is barely used (BR-SA-00, a call at iteration
+# 48 103 of 50 000, 15.12.2026).
+LLM_MIN_REMAINING = 0.1
+
+
+def _resets_llm_stagnation(old_best_cost: int, new_best_cost: int) -> bool:
+    """Whether a new best restarts the LLM stagnation count.
+
+    While the best plan is infeasible only fewer hard violations count: a
+    soft-only gain at the same hard cost used to reset it, so a run stuck
+    at 1 hard violation never called the LLM (BR-SA-00 seed 2: soft 127 ->
+    76 at 1 violation, no call in 50 000 iterations, 15.12.2026). Once
+    feasible, every new best counts, as before."""
+    new_hard = new_best_cost // INFEASIBILITY_WEIGHT
+    return new_hard == 0 or new_hard < old_best_cost // INFEASIBILITY_WEIGHT
+
+
+def _budget_left(
+    step: int, max_iterations: int, elapsed_s: float, max_seconds: float | None
+) -> float:
+    """Fraction of the run's budget still left: the smaller of the iteration
+    and the time budget."""
+    left = 1.0 - step / max_iterations
+    if max_seconds is not None:
+        left = min(left, 1.0 - elapsed_s / max_seconds)
+    return max(0.0, left)
+
 
 # Operators the solver itself fires on stagnation (see the idle_limit
 # branch). By default the selector is not offered them as ordinary moves:
@@ -385,6 +414,7 @@ def run_lahc(  # noqa: C901 — solver loop; complexity is inherent to the algor
     llm_on_feasible: bool = False,
     llm_feasible_period: int | None = None,
     llm_prune_calls: int | None = LLM_PRUNE_CALLS,
+    llm_min_remaining: float = LLM_MIN_REMAINING,
     llm_memory: bool = False,
     llm_memory_min_calls: int = MEMORY_MIN_CALLS,
     seed: int | None = None,
@@ -468,8 +498,12 @@ def run_lahc(  # noqa: C901 — solver loop; complexity is inherent to the algor
     (so the stagnation trigger may never fire): `llm_on_feasible` fires the
     LLM once when the best solution first has no hard violation, and
     `llm_feasible_period` fires it every that many iterations while the best
-    solution is feasible. An LLM heuristic with no improving candidate in
-    `llm_prune_calls` calls is removed (None keeps every heuristic).
+    solution is feasible. An LLM heuristic is removed when a window of
+    `llm_prune_calls` of its calls has no improving candidate (None keeps
+    every heuristic); the windows follow one another, so early improvements
+    do not protect it for the rest of the run. No trigger fires once less
+    than `llm_min_remaining` of the budget is left. While the best plan is
+    infeasible, only fewer hard violations restart the stagnation trigger.
 
     With `llm_memory` (fragment variants "frag"/"seed") the loop counts, for
     every LLM fragment chooser, its calls (failed ones too), improving
@@ -595,7 +629,8 @@ def run_lahc(  # noqa: C901 — solver loop; complexity is inherent to the algor
     # llm_feasible_period); step of the last LLM firing
     _llm_due = False
     _llm_fired_step = 0
-    # per LLM heuristic: calls and improving candidates (llm_prune_calls)
+    # per LLM heuristic: calls and improving candidates in the current window
+    # of llm_prune_calls calls
     _llm_calls: dict[str, int] = {}
     _llm_improving: dict[str, int] = {}
     # llm_memory: per LLM heuristic with code (fragment choosers), in the
@@ -727,8 +762,13 @@ def run_lahc(  # noqa: C901 — solver loop; complexity is inherent to the algor
             and step - _llm_fired_step >= llm_feasible_period
         ):
             _llm_due = True
-        if (llm_enabled or llm_operators) and (
-            _llm_stagnant >= _llm_trigger or _llm_due
+        if (
+            (llm_enabled or llm_operators)
+            and (_llm_stagnant >= _llm_trigger or _llm_due)
+            and _budget_left(
+                step, max_iterations, time.monotonic() - t_start, max_seconds
+            )
+            >= llm_min_remaining
         ):
             _llm_due = False
             _llm_fired_step = step
@@ -957,7 +997,8 @@ def run_lahc(  # noqa: C901 — solver loop; complexity is inherent to the algor
                         )
                     if best_cost <= progress_reference * (1 - min_relative_improvement):
                         stagnant_iterations = 0
-                        _llm_stagnant = 0
+                        if _resets_llm_stagnation(old_best_cost, best_cost):
+                            _llm_stagnant = 0
                         progress_reference = best_cost
                         perturbation_tier = 0
                     if open_perturbation is not None:
@@ -994,6 +1035,16 @@ def run_lahc(  # noqa: C901 — solver loop; complexity is inherent to the algor
                         best_cost=best_cost,
                     )
                 )
+            if (
+                llm_prune_calls
+                and heuristic.source != "manual"
+                and _llm_calls.get(heuristic.id, 0) >= llm_prune_calls
+                and _llm_improving.get(heuristic.id, 0) > 0
+            ):
+                # the window had an improving candidate: start the next one
+                # (llm_1105 kept 7% of the budget on 2 early gains, 15.12.2026)
+                _llm_calls[heuristic.id] = 0
+                _llm_improving[heuristic.id] = 0
             if (
                 llm_prune_calls
                 and heuristic.source != "manual"

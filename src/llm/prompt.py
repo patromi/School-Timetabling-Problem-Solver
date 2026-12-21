@@ -16,7 +16,7 @@ from dataclasses import dataclass
 
 from src.heuristics import Heuristic
 from src.llm.kb import retrieve
-from src.model import Instance, Solution
+from src.model import Constraint, Instance, Solution
 from src.selectors import UCBSelector
 
 VARIANT_A = "a"
@@ -220,6 +220,37 @@ def _violation_examples(diagnostic: Diagnostic, max_examples: int = 5) -> str:
     return "\n".join(examples)
 
 
+def _short(value: object, max_items: int = 3) -> str:
+    """repr of a params value with long lists cut to their first items."""
+    if isinstance(value, list) and len(value) > max_items:
+        shown = ", ".join(repr(v) for v in value[:max_items])
+        return f"[{shown}, ... ({len(value)} in all)]"
+    return repr(value)
+
+
+def _constraint_params(diagnostic: Diagnostic) -> str:
+    """One example of `constraint.params` per constraint type of the
+    instance, with its real keys and value formats. Without it R1 guessed
+    keys ("MaxDays", "MaximumDays" instead of "Maximum"), the lookup came
+    back empty and the heuristic never changed anything (BR-SA-00,
+    15.12.2026)."""
+    first: dict[str, Constraint] = {}
+    count: dict[str, int] = {}
+    for c in diagnostic.instance.constraints:
+        first.setdefault(c.type, c)
+        count[c.type] = count.get(c.type, 0) + 1
+    lines = []
+    for ctype, c in first.items():
+        params = (
+            "{" + ", ".join(f"{k!r}: {_short(v)}" for k, v in c.params.items()) + "}"
+        )
+        kind = "hard" if c.required else "soft"
+        lines.append(
+            f"  {ctype} ({count[ctype]} in instance, e.g. {kind}): params = {params}"
+        )
+    return "\n".join(lines)
+
+
 def _structure(diagnostic: Diagnostic) -> str:
     """Resources whose lessons fill the whole week: a single move of their
     lesson always clashes (BR-SA-00: all 6 classes, 07.12.2026)."""
@@ -272,6 +303,9 @@ def build(diagnostic: Diagnostic, variant: str = VARIANT_A) -> list[dict[str, st
         "",
         "## Instance structure",
         _structure(diagnostic),
+        "",
+        "## Constraint parameters (exact keys; values are strings)",
+        _constraint_params(diagnostic),
         "",
         "## Heuristic effectiveness ranking (UCB Q-values)",
         _heuristic_ranking(diagnostic),

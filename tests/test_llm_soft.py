@@ -185,12 +185,28 @@ def test_unproductive_llm_heuristic_is_removed() -> None:
     assert stats.llm_unproductive_dropped == 1
 
 
-def test_manual_and_improving_heuristics_are_kept() -> None:
-    move_best = next(h for h in MANUAL_HEURISTICS if h.id == "move_best")
-    helpful = _llm("llm_helpful", move_best.apply)
+def test_manual_heuristics_are_never_removed() -> None:
     stats = RunStats()
-    _run(stats, heuristics=[*MANUAL_HEURISTICS, helpful], llm_prune_calls=30)
+    _run(stats, heuristics=list(MANUAL_HEURISTICS), llm_prune_calls=30)
     assert stats.llm_unproductive_dropped == 0
+
+
+def test_improving_llm_heuristic_outlives_its_window() -> None:
+    # okno z poprawą zaczyna następne okno zamiast usuwać heurystykę; po
+    # dojściu do optimum move_best też może wypaść, gdy całe okno bez poprawy
+    move_best = next(h for h in MANUAL_HEURISTICS if h.id == "move_best")
+    calls = [0]
+
+    def helpful(s: Solution, i: Instance, r: random.Random) -> Solution:
+        calls[0] += 1
+        return move_best.apply(s, i, r)
+
+    _run(
+        RunStats(),
+        heuristics=[*MANUAL_HEURISTICS, _llm("llm_helpful", helpful)],
+        llm_prune_calls=30,
+    )
+    assert calls[0] > 30  # przeżyła pierwsze okno (60: wypadła po drugim)
 
 
 def test_pruning_can_be_switched_off() -> None:
@@ -295,3 +311,52 @@ def test_step4_rejects_heuristics_that_always_break_a_feasible_plan() -> None:
     swapping = CLASHING_MOVE.replace("not move_is_clash_free", "move_is_clash_free")
     result, heuristic = validate(swapping, "llm_ok", instance, solution, pool)
     assert "no feasible result" not in result.error
+
+
+# ── poprawki po teście discounted UCB + sa-lex (15.12.2026) ──────────────────
+
+
+W = lahc_module.INFEASIBILITY_WEIGHT
+
+
+def test_soft_only_best_while_infeasible_keeps_llm_stagnation() -> None:
+    # BR-SA-00, seed 2: przy 1 naruszeniu twardym poprawy miękkie (127 -> 76)
+    # zerowały licznik i LLM nie ruszył ani razu w 50 tys. iteracji
+    reset = lahc_module._resets_llm_stagnation
+    assert not reset(1 * W + 127, 1 * W + 76)
+    assert reset(2 * W + 10, 1 * W + 90)  # mniej naruszeń twardych
+    assert reset(1 * W + 10, 0 * W + 90)  # pierwszy plan wykonalny
+    assert reset(0 * W + 60, 0 * W + 52)  # faza wykonalna: każda poprawa
+
+
+def test_budget_left_fraction() -> None:
+    left = lahc_module._budget_left
+    assert left(0, 1000, 0.0, None) == 1.0
+    assert left(900, 1000, 0.0, None) == pytest.approx(0.1)
+    assert left(100, 1000, 75.0, 100.0) == pytest.approx(0.25)  # min z obu
+
+
+def test_llm_not_called_near_end_of_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+    # seed 0 / a: drugie wywołanie na iteracji 48 103 z 50 000
+    steps = _count_llm_calls(monkeypatch)
+    _run(RunStats(), llm_enabled=True, llm_feasible_period=500, llm_min_remaining=0.5)
+    assert steps and all(s < 2000 for s in steps)
+
+
+def test_llm_heuristic_with_only_early_improvements_is_removed() -> None:
+    # przed poprawką jedna „poprawa” dawała dożywotnią ochronę (llm_1105:
+    # 2 poprawy, 2800 wywołań, 7,3% budżetu); teraz liczy się każde okno
+    move_best = next(h for h in MANUAL_HEURISTICS if h.id == "move_best")
+    calls = [0]
+
+    def early(s: Solution, i: Instance, r: random.Random) -> Solution:
+        calls[0] += 1
+        return move_best.apply(s, i, r) if calls[0] <= 10 else s
+
+    stats = RunStats()
+    _run(
+        stats,
+        heuristics=[*MANUAL_HEURISTICS, _llm("llm_early", early)],
+        llm_prune_calls=30,
+    )
+    assert stats.llm_unproductive_dropped == 1
