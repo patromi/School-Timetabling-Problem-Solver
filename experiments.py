@@ -26,6 +26,7 @@ import os
 import random
 import sys
 import time
+from collections.abc import Sequence
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from dataclasses import dataclass, fields
 from pathlib import Path
@@ -33,6 +34,7 @@ from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from src.acceptance import AcceptanceCriterion
+    from src.model import Instance
     from src.selectors import HeuristicSelector
 
 from src.lfs_sync import pull_generated as _lfs_pull
@@ -105,6 +107,74 @@ MIN_RELATIVE_IMPROVEMENT = 0.0
 # has to be out of reach. It used to be 10 million, which a fast instance
 # (GR-PA-08 does ~3000 it/s) hits after ~1 h and then stops early.
 MAX_ITERATIONS = 1_000_000_000
+
+# Per-process cache of parsed XHSTT archives so workers parse XML at most once
+# (or inherit the already-parsed dict via fork on Linux).
+_ARCHIVE_INSTANCES: dict[Path, dict[str, "Instance"]] = {}
+
+
+def _load_archive_instances(
+    archive_path: Path = DEFAULT_ARCHIVE,
+) -> dict[str, "Instance"]:
+    resolved = archive_path.resolve()
+    cached = _ARCHIVE_INSTANCES.get(resolved)
+    if cached is None:
+        from src.parser import parse_archive
+
+        archive_text = archive_path.read_text(encoding="utf-8-sig")
+        cached = {i.id: i for i in parse_archive(archive_text)}
+        _ARCHIVE_INSTANCES[resolved] = cached
+    return cached
+
+
+def _init_worker(
+    archive_path_str: str,
+    evaluation: str,
+    warmup_instance_id: str | None,
+) -> None:
+    instances = _load_archive_instances(Path(archive_path_str))
+    if evaluation != "numba" or not instances:
+        return
+    from src.construct import build_initial
+    from src.lahc import run_lahc
+
+    inst = (
+        instances[warmup_instance_id]
+        if warmup_instance_id is not None and warmup_instance_id in instances
+        else next(iter(instances.values()))
+    )
+    rng = random.Random(0)
+    run_lahc(
+        inst,
+        build_initial(inst, rng),
+        rng,
+        max_iterations=15,
+        evaluation="numba",
+    )
+    # compile (or load from cache) the LNS kernels too, outside the timed run
+    from src.lns import rebuild, resource_day_fragment
+    from src.numba_eval import NumbaIncrementalEvaluator
+
+    plan = build_initial(inst, rng)
+    rebuild(
+        plan,
+        inst,
+        rng,
+        resource_day_fragment()(plan, inst, rng),
+        NumbaIncrementalEvaluator(inst, plan),  # type: ignore[arg-type]
+        max_nodes=50,
+    )
+
+
+def _cost_by_type_from_costs(
+    instance: "Instance", costs: Sequence[int]
+) -> dict[str, dict[str, int]]:
+    breakdown: dict[str, dict[str, int]] = {"hard": {}, "soft": {}}
+    for constraint, value in zip(instance.constraints, costs, strict=True):
+        if value:
+            part = breakdown["hard" if constraint.required else "soft"]
+            part[constraint.type] = part.get(constraint.type, 0) + value
+    return breakdown
 
 
 @dataclass
@@ -353,6 +423,7 @@ def _run_one(
     salex_p0_soft: float | None = None,
     save_xml_dir: "str | None" = None,
     initial_xml: "str | None" = None,
+    evaluation: str = "numba",
     llm_on_feasible: bool = False,
     llm_feasible_period: int | None = None,
     # None: src.lahc.LLM_PRUNE_CALLS; 0: never remove an LLM heuristic
@@ -372,26 +443,35 @@ def _run_one(
     import src.lahc as lahc_module
     from src.construct import build_greedy, build_initial
     from src.cost import cost_by_constraint_type
-    from src.evaluator_ref import evaluate_cost_components
+    from src.evaluator_ref import INFEASIBILITY_WEIGHT, evaluate_cost_components
     from src.heuristics import MANUAL_HEURISTICS
     from src.lahc import RunStats, run_lahc
     from src.llm.pool import GenerationStats
-    from src.parser import parse_archive
     from src.solve_log import SolveLogger
 
-    archive_text = DEFAULT_ARCHIVE.read_text(encoding="utf-8-sig")
-    instances = parse_archive(archive_text)
-    instance = next(i for i in instances if i.id == instance_id)
+    instance = _load_archive_instances(DEFAULT_ARCHIVE)[instance_id]
 
     rng = random.Random(seed)
     if initial_xml is not None:
         from src.parser import parse_solution_groups
-        soln_groups = parse_solution_groups(_Path(initial_xml).read_text(encoding="utf-8"))
+
+        soln_groups = parse_solution_groups(
+            _Path(initial_xml).read_text(encoding="utf-8")
+        )
         initial = soln_groups[0].solutions[0]
     else:
         build = build_greedy if construct == "greedy" else build_initial
         initial = build(instance, rng)
-    inf0, obj0 = evaluate_cost_components(instance, initial)
+    init_costs: tuple[int, ...] | None = None
+    if evaluation == "numba":
+        from src.numba_eval import NumbaIncrementalEvaluator
+
+        init_ev = NumbaIncrementalEvaluator(instance, initial)
+        inf0, obj0 = init_ev.cost.infeasibility, init_ev.cost.objective
+        if log_path is not None:
+            init_costs = init_ev.constraint_costs()
+    else:
+        inf0, obj0 = evaluate_cost_components(instance, initial)
 
     base_pool = [h for h in MANUAL_HEURISTICS if h.id not in exclude_heuristics]
     if lns == "random":
@@ -515,7 +595,7 @@ def _run_one(
                 max_seconds=_warm_secs,
                 selector=UCBSelector(),
                 acceptance=_warm_acc,
-                evaluation="incremental",
+                evaluation=evaluation,
                 idle_limit=idle_limit,
                 heuristics=base_pool,
                 perturbations=perturbations,
@@ -541,7 +621,7 @@ def _run_one(
                 salex_p0_hard,
                 salex_p0_soft,
             )
-            best, _ = run_lahc(
+            best, best_cost = run_lahc(
                 instance,
                 _warm_best,
                 rng,
@@ -549,7 +629,7 @@ def _run_one(
                 max_seconds=_main_secs,
                 selector=_policy_sel,
                 acceptance=acceptance,
-                evaluation="incremental",
+                evaluation=evaluation,
                 idle_limit=idle_limit,
                 heuristics=base_pool,
                 perturbations=perturbations,
@@ -564,7 +644,7 @@ def _run_one(
                 stats=run_stats,
             )
         else:
-            best, _ = run_lahc(
+            best, best_cost = run_lahc(
                 instance,
                 initial,
                 rng,
@@ -574,7 +654,7 @@ def _run_one(
                 max_seconds=None if iteration_budget is not None else time_limit,
                 selector=selector,
                 acceptance=acceptance,
-                evaluation="incremental",
+                evaluation=evaluation,
                 on_progress=_on_progress,
                 progress_every=LOG_WINDOW_SIZE,
                 logger=logger,
@@ -609,21 +689,30 @@ def _run_one(
             log_file.close()
 
     elapsed = time.monotonic() - t0
-    inf1, obj1 = evaluate_cost_components(instance, best)
-    gap = gap_to_lb(instance_id, inf1, obj1)
+    if evaluation == "numba":
+        inf1 = best_cost // INFEASIBILITY_WEIGHT
+        obj1 = best_cost % INFEASIBILITY_WEIGHT
+    else:
+        inf1, obj1 = evaluate_cost_components(instance, best)
 
     if save_xml_dir is not None and inf1 == 0:
-        from src.xml_writer import render_archive_with_solution_groups, extract_instance_archive
         from src.model import SolutionGroup
+        from src.xml_writer import (
+            extract_instance_archive,
+            render_archive_with_solution_groups,
+        )
+
         xml_dir = _Path(save_xml_dir)
         xml_dir.mkdir(parents=True, exist_ok=True)
         xml_name = f"{instance_id}_{selector_name}_{acceptance_name}_seed{seed:02d}_obj{obj1}.xml"
+        archive_text = DEFAULT_ARCHIVE.read_text(encoding="utf-8-sig")
         single_xml = extract_instance_archive(archive_text, instance_id)
         group = SolutionGroup(id=f"{selector_name}_{instance_id}_seed{seed}", solutions=[best])
         (xml_dir / xml_name).write_text(
             render_archive_with_solution_groups(single_xml, [group]),
             encoding="utf-8",
         )
+    gap = gap_to_lb(instance_id, inf1, obj1)
 
     llm_calls = llm_stats.total_calls if llm_stats else 0
     llm_candidates_gen = llm_stats.candidates_generated if llm_stats else 0
@@ -632,6 +721,18 @@ def _run_one(
     llm_call_failures = llm_stats.llm_call_failures if llm_stats else 0
 
     if logger is not None and log_path is not None:
+        if evaluation == "numba":
+            from src.numba_eval import NumbaIncrementalEvaluator
+
+            assert init_costs is not None
+            by_type_before = _cost_by_type_from_costs(instance, init_costs)
+            by_type_after = _cost_by_type_from_costs(
+                instance, NumbaIncrementalEvaluator(instance, best).constraint_costs()
+            )
+        else:
+            by_type_before = cost_by_constraint_type(instance, initial)
+            by_type_after = cost_by_constraint_type(instance, best)
+
         with _Path(log_path).open("a", encoding="utf-8") as f:
             f.write(
                 json.dumps(
@@ -641,6 +742,7 @@ def _run_one(
                         "selector": selector_name,
                         "acceptance": acceptance_name,
                         "acceptance_detail": acceptance.name,
+                        "evaluation": evaluation,
                         "seed": seed,
                         "construct": construct,
                         "select_perturbations": select_perturbations,
@@ -671,8 +773,8 @@ def _run_one(
                         "objective_before": obj0,
                         "infeasibility_after": inf1,
                         "objective_after": obj1,
-                        "by_type_before": cost_by_constraint_type(instance, initial),
-                        "by_type_after": cost_by_constraint_type(instance, best),
+                        "by_type_before": by_type_before,
+                        "by_type_after": by_type_after,
                         "iterations_done": iters_done[0],
                         "elapsed_s": round(elapsed, 1),
                         "llm_s": round(run_stats.llm_s, 1),
@@ -996,6 +1098,12 @@ def main() -> None:
         help="Disable per-run JSONL logging",
     )
     parser.add_argument(
+        "--evaluation",
+        choices=["numba", "incremental", "full"],
+        default="numba",
+        help="Candidate cost evaluator: numba (default), incremental, or full",
+    )
+    parser.add_argument(
         "--preset",
         choices=["domyslny", "przed_strojeniem", "bazowy"],
         default="domyslny",
@@ -1176,10 +1284,16 @@ def main() -> None:
         f"{len(llm_variants)} LLM-wariantow x {len(args.lns)} LNS = {total} uruchomien"
     )
     if args.iterations is not None:
-        print(f"  Limit iteracji: {args.iterations}/run  Workers: {args.workers}")
+        print(
+            f"  Limit iteracji: {args.iterations}/run  "
+            f"Workers: {args.workers}  Ewaluator: {args.evaluation}"
+        )
         print("  Szacowany czas całkowity: nieznany (tryb iteracyjny)")
     else:
-        print(f"  Limit czasu: {args.time_limit:.0f}s/run  Workers: {args.workers}")
+        print(
+            f"  Limit czasu: {args.time_limit:.0f}s/run  "
+            f"Workers: {args.workers}  Ewaluator: {args.evaluation}"
+        )
         est_wall = args.time_limit * total / args.workers
         print(f"  Szacowany czas całkowity: ~{est_wall / 60:.0f} min")
     if log_dir:
@@ -1201,66 +1315,75 @@ def main() -> None:
     done = 0
     t_wall = time.monotonic()
 
-    with ProcessPoolExecutor(max_workers=args.workers) as pool:
-        futures = {
-            pool.submit(
-                _run_one,
-                inst,
-                sel,
-                acc,
-                seed,
-                args.time_limit,
-                _log_name(inst, sel, acc, seed, llm, lns),
-                args.construct,
-                args.select_perturbations,
-                args.time_aware_reward,
-                tuple(args.exclude_heuristic),
-                args.perturbations and not args.no_perturbations,
-                llm,
-                args.llm_trigger,
-                args.iterations,
-                args.idle_limit,
-                args.reheat,
-                args.untuned_sa,
-                llm_op,
-                tuned_configs.get(sel),
-                args.salex_p0_hard,
-                args.salex_p0_soft,
-                args.save_xml,
-                args.initial_xml,
-                args.llm_on_feasible,
-                args.llm_feasible_period,
-                args.llm_prune_calls,
-                lns,
-                mem and llm in FRAGMENT_VARIANTS,
-            ): (inst, sel, acc, seed, llm, llm_op, lns)
-            for inst, sel, acc, seed, llm, llm_op, lns, mem in jobs
-        }
-        for fut in as_completed(futures):
-            inst, sel, acc, seed, llm, llm_op, lns = futures[fut]
-            try:
-                r = fut.result()
-                results.append(r)
-                _append_csv(r, args.output)
-                done += 1
-                llm_info = (
-                    f"  llm={llm} acc={r.llm_accepted}/{r.llm_candidates}"
-                    if llm != "none"
-                    else ""
-                )
-                op_info = f"  op={llm_op}" if llm_op != "none" else ""
-                op_info += f"  lns={lns}" if lns != "none" else ""
-                print(
-                    f"  [{done:>3}/{total}] {inst:12} {sel:15} {acc:4} seed={seed}  "
-                    f"inf={r.infeasibility_after:>5}  obj={r.objective_after:>6}  "
-                    f"iter={r.iterations_done:>7}  {r.elapsed_s:.0f}s{llm_info}{op_info}"
-                )
-            except Exception as e:
-                done += 1
-                print(
-                    f"  [{done:>3}/{total}] {inst} {sel} {acc} seed={seed} llm={llm} op={llm_op} lns={lns}  BLAD: {e}",
-                    file=sys.stderr,
-                )
+    if jobs:
+        # Parse the XHSTT archive once before spawning/forking workers.
+        _load_archive_instances(DEFAULT_ARCHIVE)
+        with ProcessPoolExecutor(
+            max_workers=args.workers,
+            initializer=_init_worker,
+            initargs=(str(DEFAULT_ARCHIVE), args.evaluation, jobs[0][0]),
+        ) as pool:
+            futures = {
+                pool.submit(
+                    _run_one,
+                    inst,
+                    sel,
+                    acc,
+                    seed,
+                    args.time_limit,
+                    _log_name(inst, sel, acc, seed, llm, lns),
+                    args.construct,
+                    args.select_perturbations,
+                    args.time_aware_reward,
+                    tuple(args.exclude_heuristic),
+                    args.perturbations and not args.no_perturbations,
+                    llm,
+                    args.llm_trigger,
+                    args.iterations,
+                    args.idle_limit,
+                    args.reheat,
+                    args.untuned_sa,
+                    llm_op,
+                    tuned_configs.get(sel),
+                    args.salex_p0_hard,
+                    args.salex_p0_soft,
+                    args.save_xml,
+                    args.initial_xml,
+                    args.evaluation,
+                    args.llm_on_feasible,
+                    args.llm_feasible_period,
+                    args.llm_prune_calls,
+                    lns,
+                    mem and llm in FRAGMENT_VARIANTS,
+                ): (inst, sel, acc, seed, llm, llm_op, lns)
+                for inst, sel, acc, seed, llm, llm_op, lns, mem in jobs
+            }
+            for fut in as_completed(futures):
+                inst, sel, acc, seed, llm, llm_op, lns = futures[fut]
+                try:
+                    r = fut.result()
+                    results.append(r)
+                    _append_csv(r, args.output)
+                    done += 1
+                    llm_info = (
+                        f"  llm={llm} acc={r.llm_accepted}/{r.llm_candidates}"
+                        if llm != "none"
+                        else ""
+                    )
+                    op_info = f"  op={llm_op}" if llm_op != "none" else ""
+                    op_info += f"  lns={lns}" if lns != "none" else ""
+                    print(
+                        f"  [{done:>3}/{total}] {inst:12} {sel:15} {acc:4} seed={seed}  "
+                        f"inf={r.infeasibility_after:>5}  obj={r.objective_after:>6}  "
+                        f"iter={r.iterations_done:>7}  {r.elapsed_s:.0f}s{llm_info}{op_info}"
+                    )
+                except Exception as e:
+                    done += 1
+                    print(
+                        f"  [{done:>3}/{total}] {inst} {sel} {acc} seed={seed} "
+                        f"llm={llm} op={llm_op} lns={lns}  BLAD: {e}",
+                        file=sys.stderr,
+                    )
 
     elapsed_min = (time.monotonic() - t_wall) / 60
     print(f"\nWszystkie uruchomienia zakonczone w {elapsed_min:.1f} min")

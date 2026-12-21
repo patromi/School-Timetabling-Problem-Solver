@@ -30,6 +30,7 @@ import traceback
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 from src.heuristics import Heuristic
 from src.llm import client as llm_client
@@ -196,6 +197,7 @@ def _from_replay(
     prompt_variant: str,
     model: str,
     stats: GenerationStats,
+    evaluator: Any = None,
     replay_variant: str | None = None,
 ) -> list[Heuristic] | None:
     """Heuristics saved for this trigger in the replay file, re-validated by
@@ -225,6 +227,7 @@ def _from_replay(
             seed=_validation_seed(seed, trigger_idx, sample_idx),
             skip_effectiveness=True,
             source="llm_replay",
+            evaluator=evaluator,
         )
         results.append(result)
         if heuristic is not None:
@@ -240,6 +243,7 @@ def _validate_safely(
     solution: Solution,
     pool: list[Heuristic],
     seed: int,
+    evaluator: Any = None,
     prompt_variant: str = VARIANT_A,
 ) -> tuple[llm_validator.ValidationResult, Heuristic | None]:
     """validate(), with an unexpected exception inside it recorded as a
@@ -253,6 +257,7 @@ def _validate_safely(
             pool=pool,
             seed=seed,
             source="llm_fresh",
+            evaluator=evaluator,
         )
     except Exception:
         error = f"validate() raised: {traceback.format_exc()[-500:]}"
@@ -279,6 +284,7 @@ def maybe_generate(  # noqa: C901 — replay path, fresh path, two variants
     use_cache: bool = True,
     seed: int | None = None,
     trigger_idx: int = 0,
+    evaluator: Any = None,
     memory: "list[tuple[str, llm_fragment.ChooserRecord]] | None" = None,
 ) -> tuple[list[Heuristic], int, int]:
     """Try to generate and validate new heuristics via LLM.
@@ -332,6 +338,7 @@ def maybe_generate(  # noqa: C901 — replay path, fresh path, two variants
             prompt_variant,
             model,
             stats,
+            evaluator=evaluator,
             replay_variant=replay_variant,
         )
         if replayed is not None:
@@ -395,7 +402,8 @@ def maybe_generate(  # noqa: C901 — replay path, fresh path, two variants
             solution,
             pool,
             _validation_seed(seed, trigger_idx, sample_idx),
-            prompt_variant,
+            evaluator=evaluator,
+            prompt_variant=prompt_variant,
         )
         results.append(result)
 

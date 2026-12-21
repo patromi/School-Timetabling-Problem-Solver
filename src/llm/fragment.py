@@ -497,10 +497,13 @@ def validate(
     skip_effectiveness: bool = False,
     source: str = "llm_fresh",
     variant: str = VARIANT_FRAGMENT,
+    evaluator: object = None,
 ) -> tuple[ValidationResult, Heuristic | None]:
     """The 4-step pipeline for a fragment or seed chooser (the signature of
     src.llm.validator.validate plus `variant`; src.llm.pool dispatches)."""
-    del pool  # step 4 needs no baseline: the rebuild never worsens the plan
+    # step 4 needs no baseline (the rebuild never worsens the plan) and scores
+    # with its own evaluator
+    del pool, evaluator
     entry, _ = _entry(variant)
     static = sandbox.static_check(code, entry=entry)
     if not static["ok"]:

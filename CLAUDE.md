@@ -249,6 +249,15 @@ Pracuj etapami. Przed rozpoczęciem etapu przedstaw krótki plan plików i inter
 > względem bieżącego” (plan błądzi przy T_hard ≈ 1), brak ewaluatora w sandboksie, brak limitu
 > czasu strażnika na Windows.
 
+> **Numba (21.12.2026, issue #108): domyślny tryb ewaluacji to `numba`** (`run_lahc`, `run_solver.py`,
+> `experiments.py --evaluation numba/incremental/full`). `src/numba_eval.py` to ten sam silnik
+> przyrostowy co `src/incremental.py` w kodzie maszynowym, a `src/lns_numba.py` to odbudowa LNS;
+> wersje w Pythonie są wzorcem i muszą dawać ten sam wynik, te same losowania i statystyki
+> (`tests/test_numba_eval.py`, `tests/test_lns_numba.py`). Zmianę reguły kosztu wprowadzaj w
+> `evaluator_ref/`, `incremental.py` **i** `numba_eval.py`, potem sprawdź HSEval
+> (`verify_evaluator_hseval.py`, plany z `--save-xml`: `verify_saved_xml.py`). LNS random jest 12–14×
+> szybszy, a przebiegi odtwarzają job 1208098. Pierwsze uruchomienie kompiluje kod (cache na dysku).
+
 Obecnie zaimplementowany pipeline to construct + Late Acceptance Hill Climbing (LAHC), czyli **etap
 przejściowy sprzed powyższej specyfikacji** — nie ma jeszcze selektora RL (Etap 6) ani generatora LLM
 (Etap 7); akceptacja kandydatów działa wg reguły LAHC (Burke & Bykov), nie symulowanego wyżarzania z

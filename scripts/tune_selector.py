@@ -345,16 +345,46 @@ Task = tuple[Config, str, int, int, str | None]
 Row = dict[str, Any]
 
 _instances: dict[str, Any] = {}
+_evaluation: str = "numba"
 
 
-def _instance(instance_id: str) -> Any:
-    """Instancja z archiwum; parsowana raz na proces roboczy."""
+def _load_instances() -> dict[str, Any]:
+    """Parsuje archiwum raz na proces roboczy (albo dziedziczy przez fork)."""
     if not _instances:
         from src.parser import parse_archive
 
         text = ARCHIVE.read_text(encoding="utf-8-sig")
         _instances.update({i.id: i for i in parse_archive(text)})
-    return _instances[instance_id]
+    return _instances
+
+
+def _instance(instance_id: str) -> Any:
+    """Instancja z archiwum; parsowana raz na proces roboczy."""
+    return _load_instances()[instance_id]
+
+
+def _init_worker(evaluation: str, warmup_instance_id: str | None) -> None:
+    global _evaluation
+    _evaluation = evaluation
+    instances = _load_instances()
+    if evaluation != "numba" or not instances:
+        return
+    from src.construct import build_initial
+    from src.lahc import run_lahc
+
+    inst = (
+        instances[warmup_instance_id]
+        if warmup_instance_id is not None and warmup_instance_id in instances
+        else next(iter(instances.values()))
+    )
+    rng = random.Random(0)
+    run_lahc(
+        inst,
+        build_initial(inst, rng),
+        rng,
+        max_iterations=15,
+        evaluation="numba",
+    )
 
 
 def _make_selector(
@@ -385,7 +415,7 @@ def _make_selector(
     raise ValueError(f"Nieznany selektor: {cfg.selector}")
 
 
-def run_task(task: Task) -> Row:
+def run_task(task: Task, evaluation: str | None = None) -> Row:
     """Jeden przebieg solvera w procesie roboczym."""
     import src.lahc as lahc_module
     from src.acceptance import AutoSAAcceptance
@@ -394,6 +424,7 @@ def run_task(task: Task) -> Row:
     from src.heuristics import MANUAL_HEURISTICS
     from src.solve_log import SolveLogger
 
+    eval_mode = _evaluation if evaluation is None else evaluation
     cfg, instance_id, seed, iterations, log_path = task
     instance = _instance(instance_id)
     # premia za nowe najlepsze jest stałą modułu; proces wykonuje jeden
@@ -402,7 +433,13 @@ def run_task(task: Task) -> Row:
 
     rng = random.Random(seed)
     initial = build_greedy(instance, rng)
-    inf0, obj0 = evaluate_cost_components(instance, initial)
+    if eval_mode == "numba":
+        from src.numba_eval import NumbaIncrementalEvaluator
+
+        init_ev = NumbaIncrementalEvaluator(instance, initial)
+        inf0, obj0 = init_ev.cost.infeasibility, init_ev.cost.objective
+    else:
+        inf0, obj0 = evaluate_cost_components(instance, initial)
     selector, pool = _make_selector(cfg, instance, list(MANUAL_HEURISTICS))
     acceptance = AutoSAAcceptance(
         t0_factor=cfg.t0,
@@ -426,7 +463,7 @@ def run_task(task: Task) -> Row:
             max_iterations=iterations,
             selector=selector,
             acceptance=acceptance,
-            evaluation="incremental",
+            evaluation=eval_mode,
             progress_every=LOG_WINDOW,
             logger=logger,
             idle_limit=cfg.idle,
@@ -442,7 +479,13 @@ def run_task(task: Task) -> Row:
         if log_file is not None:
             log_file.close()
     elapsed = time.monotonic() - started
-    inf1, obj1 = evaluate_cost_components(instance, best)
+    if eval_mode == "numba":
+        from src.numba_eval import NumbaIncrementalEvaluator
+
+        final_ev = NumbaIncrementalEvaluator(instance, best)
+        inf1, obj1 = final_ev.cost.infeasibility, final_ev.cost.objective
+    else:
+        inf1, obj1 = evaluate_cost_components(instance, best)
 
     if log_path is not None:
         summary = {
@@ -907,11 +950,19 @@ class RaceRunner:
         return self.finished
 
 
-def run_races(out: Path, grid: Grid, workers: int) -> None:
+def run_races(
+    out: Path, grid: Grid, workers: int, evaluation: str = "numba"
+) -> None:
     _safe_print(
         f"\n=== race: {len(RACE_SELECTORS)} wyścigi, budżet {grid.race_budget} ==="
     )
-    with ProcessPoolExecutor(max_workers=workers) as pool:
+    _load_instances()
+    warmup_id = grid.tune_instances[0] if grid.tune_instances else None
+    with ProcessPoolExecutor(
+        max_workers=workers,
+        initializer=_init_worker,
+        initargs=(evaluation, warmup_id),
+    ) as pool:
         finished = RaceRunner(out, grid, pool).run()
     elites = {}
     for name, status in finished.items():
@@ -1013,7 +1064,9 @@ def _safe_print(*args: object) -> None:
         pass
 
 
-def run_stage(out: Path, grid: Grid, stage: str, workers: int) -> None:
+def run_stage(
+    out: Path, grid: Grid, stage: str, workers: int, evaluation: str = "numba"
+) -> None:
     tasks = stage_tasks(out, grid, stage)
     path = out / f"{stage}.csv"
     done = {(r["config_id"], r["instance"], r["seed"]) for r in read_rows(path)}
@@ -1044,7 +1097,13 @@ def run_stage(out: Path, grid: Grid, stage: str, workers: int) -> None:
             with os.fdopen(fd, "w", newline="", encoding="utf-8") as tmp_f:
                 writer = csv.DictWriter(tmp_f, fieldnames=fields, extrasaction="ignore")
                 writer.writeheader()
-                with ProcessPoolExecutor(max_workers=workers) as pool:
+                _load_instances()
+                warmup_id = pending[0][1]
+                with ProcessPoolExecutor(
+                    max_workers=workers,
+                    initializer=_init_worker,
+                    initargs=(evaluation, warmup_id),
+                ) as pool:
                     futures = {pool.submit(run_task, t): t for t in pending}
                     for n, future in enumerate(as_completed(futures), 1):
                         task = futures[future]
@@ -1279,7 +1338,15 @@ def main() -> None:
     )
     parser.add_argument("--workers", type=int, default=os.cpu_count() or 1)
     parser.add_argument("--short", action="store_true", help="krótka próba działania")
+    parser.add_argument(
+        "--evaluation",
+        choices=["numba", "incremental"],
+        default="numba",
+        help="ewaluator używany przez solver (domyślnie numba)",
+    )
     args = parser.parse_args()
+    global _evaluation
+    _evaluation = args.evaluation
     rounds = {round_of(stage) for stage in args.stages}
     if len(rounds) > 1:
         parser.error("etapów różnych rund nie można łączyć")
@@ -1294,9 +1361,9 @@ def main() -> None:
         if stage in REPORT_STAGES:
             write_report(args.out, grid)
         elif stage == "race":
-            run_races(args.out, grid, args.workers)
+            run_races(args.out, grid, args.workers, args.evaluation)
         else:
-            run_stage(args.out, grid, stage, args.workers)
+            run_stage(args.out, grid, stage, args.workers, args.evaluation)
     print(f"\nGotowe: {args.out}")
 
 

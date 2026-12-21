@@ -1,7 +1,12 @@
 import random
+import threading
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from functools import cache
+
+import numpy as np
+from numpy.typing import NDArray
 
 from src.evaluator_ref import (
     _INSTANCE_REGISTRY,
@@ -20,12 +25,94 @@ from src.model import (
     SolutionEvent,
     SolutionEventResource,
 )
+from src.numba_eval import (
+    _kempe_build_board_njit,
+    _kempe_seed_partners_njit,
+    _kempe_trace_chain_njit,
+)
+
+
+@dataclass(frozen=True)
+class _MoveInstanceData:
+    events_by_id: dict[str, Event]
+    resources_by_type: dict[str, tuple[str, ...]]
+    reassignable_role_types: dict[tuple[str, str | None], str]
+    resource_alternatives: dict[tuple[str, str], tuple[str, ...]]
+    all_time_ids: tuple[str, ...]
+    valid_start_sets_by_dur: dict[int, frozenset[str]]
+    other_times_by_dur_time: dict[tuple[int, str], tuple[str, ...]]
+    event_fixed_res_ids: dict[str, frozenset[str]]
+
+
+@cache
+def _move_data_cached(instance_key: int) -> _MoveInstanceData:  # noqa: C901
+    instance = _INSTANCE_REGISTRY[instance_key]
+    events_by_id = {e.id: e for e in instance.events}
+
+    res_lists: dict[str, list[str]] = {}
+    for r in instance.resources:
+        res_lists.setdefault(r.resource_type_ref, []).append(r.id)
+    resources_by_type = {t_ref: tuple(ids) for t_ref, ids in res_lists.items()}
+
+    resource_alternatives: dict[tuple[str, str], tuple[str, ...]] = {}
+    for t_ref, ids in resources_by_type.items():
+        if len(ids) > 1:
+            for r_id in ids:
+                resource_alternatives[(t_ref, r_id)] = tuple(
+                    x for x in ids if x != r_id
+                )
+
+    reassignable_role_types: dict[tuple[str, str | None], str] = {}
+    event_fixed_res_ids: dict[str, frozenset[str]] = {}
+    for e in instance.events:
+        event_fixed_res_ids[e.id] = frozenset(
+            er.resource_ref for er in e.resources if er.resource_ref is not None
+        )
+        seen_roles: set[str | None] = set()
+        for er in e.resources:
+            if er.role in seen_roles:
+                continue
+            seen_roles.add(er.role)
+            if (
+                er.resource_type_ref is not None
+                and len(resources_by_type.get(er.resource_type_ref, ())) > 1
+            ):
+                reassignable_role_types[(e.id, er.role)] = er.resource_type_ref
+
+    all_time_ids = tuple(t.id for t in instance.times)
+    valid_start_sets_by_dur: dict[int, frozenset[str]] = {}
+    other_times_by_dur_time: dict[tuple[int, str], tuple[str, ...]] = {}
+    for e in instance.events:
+        d = e.duration
+        if d not in valid_start_sets_by_dur:
+            valid = valid_start_time_ids(instance, d)
+            valid_start_sets_by_dur[d] = frozenset(valid)
+            for t in valid:
+                other_times_by_dur_time[(d, t)] = tuple(x for x in valid if x != t)
+
+    return _MoveInstanceData(
+        events_by_id=events_by_id,
+        resources_by_type=resources_by_type,
+        reassignable_role_types=reassignable_role_types,
+        resource_alternatives=resource_alternatives,
+        all_time_ids=all_time_ids,
+        valid_start_sets_by_dur=valid_start_sets_by_dur,
+        other_times_by_dur_time=other_times_by_dur_time,
+        event_fixed_res_ids=event_fixed_res_ids,
+    )
+
+
+def _move_data(instance: Instance) -> _MoveInstanceData:
+    return _move_data_cached(_register_instance(instance))
 
 
 # Imported lazily inside split_resize_move to avoid a circular import at
 # module load time (construct imports evaluator_ref; moves imports construct).
 # The functions are stable and pure, so the lazy import is safe.
-def _get_split_helpers() -> tuple:  # type: ignore[type-arg]
+def _get_split_helpers() -> tuple[
+    Callable[[Instance, Event], tuple[int, int]],
+    Callable[[int, int, int], list[int]],
+]:
     from src.construct import _split_duration_bounds, _split_durations
 
     return _split_duration_bounds, _split_durations
@@ -79,9 +166,15 @@ def time_reassign_move(
         )
     index = rng.choice(candidates)
     event = solution.events[index]
-    other_times = [
-        t for t in valid_start_time_ids(instance, event.duration) if t != event.time_ref
-    ]
+    assert event.duration is not None and event.time_ref is not None
+    data = _move_data(instance)
+    other_times = data.other_times_by_dur_time.get((event.duration, event.time_ref))
+    if other_times is None:
+        other_times = tuple(
+            t
+            for t in valid_start_time_ids(instance, event.duration)
+            if t != event.time_ref
+        )
     if not other_times:
         raise ValueError("instance has no alternative valid time to reassign to")
     new_event = replace(event, time_ref=rng.choice(other_times))
@@ -103,19 +196,33 @@ def time_swap_move(
     same class of bug time_reassign_move had). Retries a bounded number of
     random pairs looking for a valid one rather than enumerating all
     pairs; raises if none is found in the budget."""
-    if len(solution.events) < 2:
+    events = solution.events
+    n = len(events)
+    if n < 2:
         raise ValueError("time_swap_move needs at least 2 solution events")
-    n = len(solution.events)
+    valid_sets = _move_data(instance).valid_start_sets_by_dur
+    n_range = range(n)
     for _ in range(min(_MAX_SWAP_ATTEMPTS, n * (n - 1) // 2)):
-        i, j = rng.sample(range(n), 2)
-        a, b = solution.events[i], solution.events[j]
-        if a.time_ref is None or b.time_ref is None:
+        i, j = rng.sample(n_range, 2)
+        a, b = events[i], events[j]
+        if (
+            a.time_ref is None
+            or b.time_ref is None
+            or a.duration is None
+            or b.duration is None
+        ):
             continue
-        if b.time_ref not in valid_start_time_ids(instance, a.duration):
+        set_a = valid_sets.get(a.duration)
+        if set_a is None:
+            set_a = frozenset(valid_start_time_ids(instance, a.duration))
+        if b.time_ref not in set_a:
             continue
-        if a.time_ref not in valid_start_time_ids(instance, b.duration):
+        set_b = valid_sets.get(b.duration)
+        if set_b is None:
+            set_b = frozenset(valid_start_time_ids(instance, b.duration))
+        if a.time_ref not in set_b:
             continue
-        new_events = list(solution.events)
+        new_events = list(events)
         new_events[i] = replace(a, time_ref=b.time_ref)
         new_events[j] = replace(b, time_ref=a.time_ref)
         return replace(solution, events=new_events)
@@ -130,18 +237,19 @@ def resource_reassign_move(
     a new Solution; the input is untouched. Structural sharing as in
     time_reassign_move -- only the touched SolutionEvent's resources list,
     and the one changed SolutionEventResource in it, are rebuilt."""
-    resources_by_type: dict[str, list[str]] = {}
-    for r in instance.resources:
-        resources_by_type.setdefault(r.resource_type_ref, []).append(r.id)
-    events_by_id = {e.id: e for e in instance.events}
+    data = _move_data(instance)
+    role_types = data.reassignable_role_types
+    if not role_types:
+        raise ValueError("no reassignable event resource with a same-type alternative")
 
-    candidates = []  # (event index, resource index, ResourceType id)
+    candidates: list[tuple[int, int, str]] = []
     for se_index, se in enumerate(solution.events):
-        event_def = events_by_id[se.event_ref]
+        if not se.resources:
+            continue
+        ev_ref = se.event_ref
         for r_index, sr in enumerate(se.resources):
-            er = next((x for x in event_def.resources if x.role == sr.role), None)
-            type_ref = er.resource_type_ref if er else None
-            if type_ref and len(resources_by_type.get(type_ref, [])) > 1:
+            type_ref = role_types.get((ev_ref, sr.role))
+            if type_ref is not None:
                 candidates.append((se_index, r_index, type_ref))
     if not candidates:
         raise ValueError("no reassignable event resource with a same-type alternative")
@@ -149,9 +257,15 @@ def resource_reassign_move(
     se_index, r_index, type_ref = rng.choice(candidates)
     target_event = solution.events[se_index]
     target_resource = target_event.resources[r_index]
-    alternatives = [
-        r for r in resources_by_type[type_ref] if r != target_resource.resource_ref
-    ]
+    alternatives = data.resource_alternatives.get(
+        (type_ref, target_resource.resource_ref)
+    )
+    if alternatives is None:
+        alternatives = tuple(
+            r
+            for r in data.resources_by_type[type_ref]
+            if r != target_resource.resource_ref
+        )
     new_resource = SolutionEventResource(
         role=target_resource.role, resource_ref=rng.choice(alternatives)
     )
@@ -187,6 +301,21 @@ class _KempeInstanceData:
     unavailable_by_slot: tuple[frozenset[str], ...]
     watched_resources: frozenset[str]
     linked_events: dict[str, frozenset[str]]
+    n_times: int
+    n_words: int
+    max_dur: int
+    ev_id_to_idx: dict[str, int]
+    res_id_to_idx: dict[str, int]
+    ev_fixed_res_masks: NDArray[np.uint64]
+    watched_res_mask: NDArray[np.uint64]
+    base_fixed_res_masks: NDArray[np.uint64]
+    valid_start_mask: NDArray[np.uint8]
+    valid_start_positions: dict[int, tuple[int, ...]]
+    pref_row_of_ev_dur: NDArray[np.int32]
+    pref_table: NDArray[np.uint8]
+    linked_offsets: NDArray[np.int32]
+    linked_flat: NDArray[np.int32]
+    fixed_events_span: tuple[tuple[int, int, tuple[int, ...]], ...]
 
 
 def _build_preferred_starts(
@@ -243,7 +372,7 @@ def _build_linked_events(instance: Instance) -> dict[str, frozenset[str]]:
 
 
 @cache
-def _kempe_instance_data(instance_key: int) -> _KempeInstanceData:
+def _kempe_instance_data(instance_key: int) -> _KempeInstanceData:  # noqa: C901
     instance = _INSTANCE_REGISTRY[instance_key]
     time_ids = tuple(t.id for t in instance.times)
     time_positions = {tid: k for k, tid in enumerate(time_ids)}
@@ -261,17 +390,125 @@ def _kempe_instance_data(instance_key: int) -> _KempeInstanceData:
     if not watched:
         watched = {r.id for r in instance.resources}
 
+    preferred_starts = _build_preferred_starts(instance, valid_starts)
+    unavailable_by_slot = _build_unavailable_by_slot(instance, time_positions, n_times)
+    linked_events = _build_linked_events(instance)
+
+    ev_id_to_idx = {e.id: idx for idx, e in enumerate(instance.events)}
+    res_id_to_idx: dict[str, int] = {
+        r.id: idx for idx, r in enumerate(instance.resources)
+    }
+    for e in instance.events:
+        for er in e.resources:
+            if er.resource_ref is not None and er.resource_ref not in res_id_to_idx:
+                res_id_to_idx[er.resource_ref] = len(res_id_to_idx)
+    for r_set in unavailable_by_slot:
+        for r_id in r_set:
+            if r_id not in res_id_to_idx:
+                res_id_to_idx[r_id] = len(res_id_to_idx)
+    for r_id in watched:
+        if r_id not in res_id_to_idx:
+            res_id_to_idx[r_id] = len(res_id_to_idx)
+
+    n_words = max(1, (len(res_id_to_idx) + 63) // 64)
+    n_events = len(instance.events)
+
+    ev_fixed_res_masks = np.zeros((max(1, n_events), n_words), dtype=np.uint64)
+    for idx, e in enumerate(instance.events):
+        for er in e.resources:
+            if er.resource_ref is not None:
+                r_i = res_id_to_idx[er.resource_ref]
+                ev_fixed_res_masks[idx, r_i >> 6] |= np.uint64(1) << np.uint64(r_i & 63)
+
+    watched_res_mask = np.zeros(n_words, dtype=np.uint64)
+    for r_id in watched:
+        r_i = res_id_to_idx[r_id]
+        watched_res_mask[r_i >> 6] |= np.uint64(1) << np.uint64(r_i & 63)
+
+    base_fixed_res_masks = np.zeros((max(1, n_times), n_words), dtype=np.uint64)
+    for p, r_set in enumerate(unavailable_by_slot):
+        for r_id in r_set:
+            r_i = res_id_to_idx[r_id]
+            base_fixed_res_masks[p, r_i >> 6] |= np.uint64(1) << np.uint64(r_i & 63)
+
+    fixed_events_span_list: list[tuple[int, int, tuple[int, ...]]] = []
+    fixed_ev_map: dict[str, int] = {}
+    for ev in instance.events:
+        if ev.time_ref is None:
+            continue
+        start = time_positions[ev.time_ref]
+        end = min(n_times, start + ev.duration)
+        ev_idx = ev_id_to_idx[ev.id]
+        base_fixed_res_masks[start:end] |= ev_fixed_res_masks[ev_idx]
+        idx_span = len(fixed_events_span_list)
+        fixed_events_span_list.append((start, end, (ev_idx,)))
+        fixed_ev_map[ev.id] = idx_span
+
+    max_dur = max(valid_starts.keys(), default=1)
+    valid_start_mask = np.zeros((max_dur + 1, max(1, n_times)), dtype=np.uint8)
+    valid_start_positions: dict[int, tuple[int, ...]] = {}
+    for d, tids in valid_starts.items():
+        pos_list = [p for p, tid in enumerate(time_ids) if tid in tids]
+        valid_start_positions[d] = tuple(pos_list)
+        for p in pos_list:
+            valid_start_mask[d, p] = 1
+
+    pref_row_of_ev_dur = np.full((max(1, n_events), max_dur + 1), -1, dtype=np.int32)
+    pref_rows: list[NDArray[np.uint8]] = []
+    for (ev_id, d), tids in preferred_starts.items():
+        if ev_id not in ev_id_to_idx or d > max_dur:
+            continue
+        row = np.zeros(max(1, n_times), dtype=np.uint8)
+        for tid in tids:
+            tp = time_positions.get(tid)
+            if tp is not None:
+                row[tp] = 1
+        pref_row_of_ev_dur[ev_id_to_idx[ev_id], d] = len(pref_rows)
+        pref_rows.append(row)
+    pref_table = (
+        np.stack(pref_rows) if pref_rows else np.zeros((1, max(1, n_times)), dtype=np.uint8)
+    )
+
+    linked_offsets = np.zeros(max(1, n_events) + 1, dtype=np.int32)
+    linked_flat_list: list[int] = []
+    for idx, e in enumerate(instance.events):
+        partners = linked_events.get(e.id)
+        if partners:
+            for p_id in partners:
+                p_idx = ev_id_to_idx.get(p_id)
+                if p_idx is not None:
+                    linked_flat_list.append(p_idx)
+        linked_offsets[idx + 1] = len(linked_flat_list)
+    linked_flat = (
+        np.array(linked_flat_list, dtype=np.int32)
+        if linked_flat_list
+        else np.empty(0, dtype=np.int32)
+    )
+
     return _KempeInstanceData(
         time_ids=time_ids,
         time_positions=time_positions,
         events_by_id={e.id: e for e in instance.events},
         valid_starts=valid_starts,
-        preferred_starts=_build_preferred_starts(instance, valid_starts),
-        unavailable_by_slot=_build_unavailable_by_slot(
-            instance, time_positions, n_times
-        ),
+        preferred_starts=preferred_starts,
+        unavailable_by_slot=unavailable_by_slot,
         watched_resources=frozenset(watched),
-        linked_events=_build_linked_events(instance),
+        linked_events=linked_events,
+        n_times=n_times,
+        n_words=n_words,
+        max_dur=max_dur,
+        ev_id_to_idx=ev_id_to_idx,
+        res_id_to_idx=res_id_to_idx,
+        ev_fixed_res_masks=ev_fixed_res_masks,
+        watched_res_mask=watched_res_mask,
+        base_fixed_res_masks=base_fixed_res_masks,
+        valid_start_mask=valid_start_mask,
+        valid_start_positions=valid_start_positions,
+        pref_row_of_ev_dur=pref_row_of_ev_dur,
+        pref_table=pref_table,
+        linked_offsets=linked_offsets,
+        linked_flat=linked_flat,
+        fixed_events_span=tuple(fixed_events_span_list),
     )
 
 
@@ -673,6 +910,546 @@ def _pick_general_kempe_chain(board: _KempeBoard, rng: random.Random) -> Solutio
     return _scan_any_kempe_chain(board, candidates, rng)
 
 
+class _KempeScratch:
+    def __init__(self) -> None:
+        self.cap_se: int = 0
+        self.cap_times: int = 0
+        self.cap_words: int = 0
+        self.cap_slot_occ: int = 0
+        self.se_ev_idx: NDArray[np.int32] = np.empty(0, dtype=np.int32)
+        self.se_start_pos: NDArray[np.int32] = np.empty(0, dtype=np.int32)
+        self.se_dur: NDArray[np.int32] = np.empty(0, dtype=np.int32)
+        self.se_has_res: NDArray[np.uint8] = np.empty(0, dtype=np.uint8)
+        self.se_has_extra_res: NDArray[np.uint8] = np.empty(0, dtype=np.uint8)
+        self.pref_row_of_se: NDArray[np.int32] = np.empty(0, dtype=np.int32)
+        self.se_res_masks: NDArray[np.uint64] = np.empty((0, 1), dtype=np.uint64)
+        self.movable: NDArray[np.int32] = np.empty(0, dtype=np.int32)
+        self.violating: NDArray[np.int32] = np.empty(0, dtype=np.int32)
+        self.slot_counts: NDArray[np.int32] = np.empty(0, dtype=np.int32)
+        self.slot_offsets: NDArray[np.int32] = np.empty(0, dtype=np.int32)
+        self.slot_cursor: NDArray[np.int32] = np.empty(0, dtype=np.int32)
+        self.slot_flat: NDArray[np.int32] = np.empty(0, dtype=np.int32)
+        self.side_stamp: NDArray[np.int32] = np.empty(0, dtype=np.int32)
+        self.stamp_val: int = 0
+        self.partner_stamp: NDArray[np.int32] = np.empty(0, dtype=np.int32)
+        self.partner_stamp_val: int = 0
+        self.partners_buf: NDArray[np.int32] = np.empty(0, dtype=np.int32)
+        self.q_idx: NDArray[np.int32] = np.empty(0, dtype=np.int32)
+        self.q_side: NDArray[np.int8] = np.empty(0, dtype=np.int8)
+        self.out_side1: NDArray[np.int32] = np.empty(0, dtype=np.int32)
+        self.out_side2: NDArray[np.int32] = np.empty(0, dtype=np.int32)
+
+    def ensure(self, n_se: int, n_times: int, n_words: int, total_occ: int) -> None:
+        if n_se > self.cap_se or n_words > self.cap_words:
+            cap_se = max(n_se, self.cap_se, 1)
+            cap_w = max(n_words, self.cap_words, 1)
+            self.se_ev_idx = np.empty(cap_se, dtype=np.int32)
+            self.se_start_pos = np.empty(cap_se, dtype=np.int32)
+            self.se_dur = np.empty(cap_se, dtype=np.int32)
+            self.se_has_res = np.empty(cap_se, dtype=np.uint8)
+            self.se_has_extra_res = np.empty(cap_se, dtype=np.uint8)
+            self.pref_row_of_se = np.empty(cap_se, dtype=np.int32)
+            self.se_res_masks = np.empty((cap_se, cap_w), dtype=np.uint64)
+            self.movable = np.empty(cap_se, dtype=np.int32)
+            self.violating = np.empty(cap_se, dtype=np.int32)
+            self.side_stamp = np.zeros(cap_se, dtype=np.int32)
+            self.stamp_val = 0
+            self.partner_stamp = np.zeros(cap_se, dtype=np.int32)
+            self.partner_stamp_val = 0
+            self.partners_buf = np.empty(cap_se, dtype=np.int32)
+            self.q_idx = np.empty(cap_se, dtype=np.int32)
+            self.q_side = np.empty(cap_se, dtype=np.int8)
+            self.out_side1 = np.empty(cap_se, dtype=np.int32)
+            self.out_side2 = np.empty(cap_se, dtype=np.int32)
+            self.cap_se = cap_se
+            self.cap_words = cap_w
+        if n_times > self.cap_times:
+            cap_t = max(n_times, self.cap_times, 1)
+            self.slot_counts = np.empty(cap_t, dtype=np.int32)
+            self.slot_offsets = np.empty(cap_t + 1, dtype=np.int32)
+            self.slot_cursor = np.empty(cap_t, dtype=np.int32)
+            self.cap_times = cap_t
+        if total_occ > self.cap_slot_occ:
+            cap_occ = max(total_occ, self.cap_slot_occ, 1)
+            self.slot_flat = np.empty(cap_occ, dtype=np.int32)
+            self.cap_slot_occ = cap_occ
+
+
+_KEMPE_TLS = threading.local()
+
+
+def _get_kempe_scratch() -> _KempeScratch:
+    scratch: _KempeScratch | None = getattr(_KEMPE_TLS, "scratch", None)
+    if scratch is None:
+        scratch = _KempeScratch()
+        _KEMPE_TLS.scratch = scratch
+    return scratch
+
+
+def _next_stamp(scratch: _KempeScratch) -> int:
+    scratch.stamp_val += 1
+    if scratch.stamp_val >= 2_000_000_000:
+        scratch.side_stamp.fill(0)
+        scratch.stamp_val = 1
+    return scratch.stamp_val
+
+
+def _apply_kempe_arrays(
+    solution: Solution,
+    static: _KempeInstanceData,
+    se_start_pos: NDArray[np.int32],
+    side1: NDArray[np.int32] | list[int],
+    n1: int,
+    side2: NDArray[np.int32] | list[int],
+    n2: int,
+    pos1: int,
+    pos2: int,
+) -> Solution:
+    new_events = list(solution.events)
+    tids = static.time_ids
+    for idx in range(n1):
+        u = int(side1[idx])
+        se = new_events[u]
+        new_pos = pos2 + (int(se_start_pos[u]) - pos1)
+        new_events[u] = replace(se, time_ref=tids[new_pos])
+    for idx in range(n2):
+        v = int(side2[idx])
+        se = new_events[v]
+        new_pos = pos1 + (int(se_start_pos[v]) - pos2)
+        new_events[v] = replace(se, time_ref=tids[new_pos])
+    return replace(solution, events=new_events)
+
+
+def _trace_with_width_fallback_fast(
+    seed_i: int,
+    pos1: int,
+    pos2: int,
+    static: _KempeInstanceData,
+    fixed_res_masks: NDArray[np.uint64],
+    scratch: _KempeScratch,
+    *,
+    respect_preferred: bool,
+) -> tuple[bool, int, int, bool, int]:
+    d0 = int(scratch.se_dur[seed_i])
+    st = _next_stamp(scratch)
+    ok, n1, n2, blocked = _kempe_trace_chain_njit(
+        seed_i,
+        pos1,
+        pos2,
+        d0,
+        respect_preferred,
+        static.n_times,
+        static.n_words,
+        static.max_dur,
+        scratch.se_ev_idx,
+        scratch.se_start_pos,
+        scratch.se_dur,
+        scratch.se_has_res,
+        scratch.se_res_masks,
+        fixed_res_masks,
+        scratch.slot_offsets,
+        scratch.slot_flat,
+        static.valid_start_mask,
+        scratch.pref_row_of_se,
+        static.pref_table,
+        static.linked_offsets,
+        static.linked_flat,
+        scratch.side_stamp,
+        st,
+        scratch.q_idx,
+        scratch.q_side,
+        scratch.out_side1,
+        scratch.out_side2,
+    )
+    if ok and blocked and d0 == 1:
+        st2 = _next_stamp(scratch)
+        ok2, w_n1, w_n2, w_blocked = _kempe_trace_chain_njit(
+            seed_i,
+            pos1,
+            pos2,
+            2,
+            respect_preferred,
+            static.n_times,
+            static.n_words,
+            static.max_dur,
+            scratch.se_ev_idx,
+            scratch.se_start_pos,
+            scratch.se_dur,
+            scratch.se_has_res,
+            scratch.se_res_masks,
+            fixed_res_masks,
+            scratch.slot_offsets,
+            scratch.slot_flat,
+            static.valid_start_mask,
+            scratch.pref_row_of_se,
+            static.pref_table,
+            static.linked_offsets,
+            static.linked_flat,
+            scratch.side_stamp,
+            st2,
+            scratch.q_idx,
+            scratch.q_side,
+            scratch.out_side1,
+            scratch.out_side2,
+        )
+        if ok2 and not w_blocked:
+            return True, w_n1, w_n2, False, st2
+    return ok, n1, n2, blocked, st
+
+
+def _candidate_targets_fast(
+    static: _KempeInstanceData, pos1: int, d: int
+) -> list[int]:
+    return [
+        p
+        for p in static.valid_start_positions.get(d, ())
+        if p + d <= pos1 or pos1 + d <= p
+    ]
+
+
+def _pick_defect_kempe_fast(
+    solution: Solution,
+    static: _KempeInstanceData,
+    fixed_res_masks: NDArray[np.uint64],
+    scratch: _KempeScratch,
+    n_violating: int,
+    rng: random.Random,
+) -> Solution | None:
+    seeds = scratch.violating[:n_violating].tolist()
+    rng.shuffle(seeds)
+    neutral: tuple[NDArray[np.int32], int, NDArray[np.int32], int, int, int] | None = (
+        None
+    )
+
+    for seed_i in seeds[:_MAX_KEMPE_SEEDS]:
+        pos1 = int(scratch.se_start_pos[seed_i])
+        d0 = int(scratch.se_dur[seed_i])
+        targets = _candidate_targets_fast(static, pos1, d0)
+        rng.shuffle(targets)
+
+        scratch.partner_stamp_val += 1
+        if scratch.partner_stamp_val >= 2_000_000_000:
+            scratch.partner_stamp.fill(0)
+            scratch.partner_stamp_val = 1
+        n_partners = _kempe_seed_partners_njit(
+            seed_i,
+            static.n_times,
+            static.n_words,
+            scratch.se_start_pos,
+            scratch.se_dur,
+            scratch.se_res_masks,
+            static.watched_res_mask,
+            scratch.slot_offsets,
+            scratch.slot_flat,
+            scratch.partner_stamp,
+            scratch.partner_stamp_val,
+            scratch.partners_buf,
+        )
+
+        for pos2 in targets:
+            ok, n1, n2, blocked, used_st = _trace_with_width_fallback_fast(
+                seed_i,
+                pos1,
+                pos2,
+                static,
+                fixed_res_masks,
+                scratch,
+                respect_preferred=True,
+            )
+            if not ok or blocked or n1 + n2 < 2:
+                continue
+            is_neutral = n_partners > 0
+            if is_neutral:
+                side_stamp = scratch.side_stamp
+                partners_buf = scratch.partners_buf
+                for pk in range(n_partners):
+                    if side_stamp[partners_buf[pk]] != used_st:
+                        is_neutral = False
+                        break
+            if not is_neutral:
+                return _apply_kempe_arrays(
+                    solution,
+                    static,
+                    scratch.se_start_pos,
+                    scratch.out_side1,
+                    n1,
+                    scratch.out_side2,
+                    n2,
+                    pos1,
+                    pos2,
+                )
+            if neutral is None:
+                neutral = (
+                    scratch.out_side1[:n1].copy(),
+                    n1,
+                    scratch.out_side2[:n2].copy(),
+                    n2,
+                    pos1,
+                    pos2,
+                )
+
+    if neutral is not None:
+        s1, n1, s2, n2, p1, p2 = neutral
+        return _apply_kempe_arrays(
+            solution, static, scratch.se_start_pos, s1, n1, s2, n2, p1, p2
+        )
+    return None
+
+
+def _pick_general_kempe_fast(
+    solution: Solution,
+    static: _KempeInstanceData,
+    fixed_res_masks: NDArray[np.uint64],
+    scratch: _KempeScratch,
+    n_movable: int,
+    rng: random.Random,
+) -> Solution:
+    se_has_res = scratch.se_has_res
+    movable = scratch.movable
+    candidates = [
+        int(movable[m]) for m in range(n_movable) if se_has_res[movable[m]] != 0
+    ]
+    if len(candidates) < 2:
+        raise ValueError("fewer than 2 events at the chosen times are eligible to swap")
+
+    fallback: tuple[NDArray[np.int32], int, NDArray[np.int32], int, int, int] | None = (
+        None
+    )
+    for _ in range(_MAX_KEMPE_ATTEMPTS):
+        seed_i = rng.choice(candidates)
+        pos1 = int(scratch.se_start_pos[seed_i])
+        d0 = int(scratch.se_dur[seed_i])
+        targets = _candidate_targets_fast(static, pos1, d0)
+        if not targets:
+            continue
+        pos2 = rng.choice(targets)
+        ok, n1, n2, blocked, _ = _trace_with_width_fallback_fast(
+            seed_i,
+            pos1,
+            pos2,
+            static,
+            fixed_res_masks,
+            scratch,
+            respect_preferred=True,
+        )
+        if ok and not blocked and n1 + n2 >= 2:
+            return _apply_kempe_arrays(
+                solution,
+                static,
+                scratch.se_start_pos,
+                scratch.out_side1,
+                n1,
+                scratch.out_side2,
+                n2,
+                pos1,
+                pos2,
+            )
+        if fallback is None:
+            st = _next_stamp(scratch)
+            ok_r, r_n1, r_n2, _ = _kempe_trace_chain_njit(
+                seed_i,
+                pos1,
+                pos2,
+                d0,
+                False,
+                static.n_times,
+                static.n_words,
+                static.max_dur,
+                scratch.se_ev_idx,
+                scratch.se_start_pos,
+                scratch.se_dur,
+                scratch.se_has_res,
+                scratch.se_res_masks,
+                fixed_res_masks,
+                scratch.slot_offsets,
+                scratch.slot_flat,
+                static.valid_start_mask,
+                scratch.pref_row_of_se,
+                static.pref_table,
+                static.linked_offsets,
+                static.linked_flat,
+                scratch.side_stamp,
+                st,
+                scratch.q_idx,
+                scratch.q_side,
+                scratch.out_side1,
+                scratch.out_side2,
+            )
+            if ok_r and r_n1 + r_n2 >= 2:
+                fallback = (
+                    scratch.out_side1[:r_n1].copy(),
+                    r_n1,
+                    scratch.out_side2[:r_n2].copy(),
+                    r_n2,
+                    pos1,
+                    pos2,
+                )
+
+    if fallback is not None:
+        s1, n1, s2, n2, p1, p2 = fallback
+        return _apply_kempe_arrays(
+            solution, static, scratch.se_start_pos, s1, n1, s2, n2, p1, p2
+        )
+
+    shuffled = list(candidates)
+    rng.shuffle(shuffled)
+    for seed_i in shuffled[:_MAX_KEMPE_ATTEMPTS]:
+        pos1 = int(scratch.se_start_pos[seed_i])
+        d0 = int(scratch.se_dur[seed_i])
+        for pos2 in _candidate_targets_fast(static, pos1, d0):
+            st = _next_stamp(scratch)
+            ok_s, s_n1, s_n2, _ = _kempe_trace_chain_njit(
+                seed_i,
+                pos1,
+                pos2,
+                d0,
+                False,
+                static.n_times,
+                static.n_words,
+                static.max_dur,
+                scratch.se_ev_idx,
+                scratch.se_start_pos,
+                scratch.se_dur,
+                scratch.se_has_res,
+                scratch.se_res_masks,
+                fixed_res_masks,
+                scratch.slot_offsets,
+                scratch.slot_flat,
+                static.valid_start_mask,
+                scratch.pref_row_of_se,
+                static.pref_table,
+                static.linked_offsets,
+                static.linked_flat,
+                scratch.side_stamp,
+                st,
+                scratch.q_idx,
+                scratch.q_side,
+                scratch.out_side1,
+                scratch.out_side2,
+            )
+            if ok_s and s_n1 + s_n2 >= 2:
+                return _apply_kempe_arrays(
+                    solution,
+                    static,
+                    scratch.se_start_pos,
+                    scratch.out_side1,
+                    s_n1,
+                    scratch.out_side2,
+                    s_n2,
+                    pos1,
+                    pos2,
+                )
+    raise ValueError("no two events at the chosen times share a resource to chain")
+
+
+def _kempe_chain_fast(
+    instance: Instance,
+    solution: Solution,
+    static: _KempeInstanceData,
+    rng: random.Random,
+) -> Solution | None:
+    """Numba-accelerated bipartite window Kempe chain. Returns None only if
+    the solution references a resource ID absent from `static.res_id_to_idx`."""
+    n_se = len(solution.events)
+    if n_se < 2:
+        raise ValueError("fewer than 2 events at the chosen times are eligible to swap")
+
+    t_pos = static.time_positions
+    ev_map = static.ev_id_to_idx
+    res_map = static.res_id_to_idx
+    max_dur = static.max_dur
+    n_words = static.n_words
+
+    scratch = _get_kempe_scratch()
+    scratch.ensure(n_se, static.n_times, n_words, max(1, n_se * max_dur))
+
+    se_ev_idx = scratch.se_ev_idx
+    se_start_pos = scratch.se_start_pos
+    se_dur = scratch.se_dur
+    se_has_extra = scratch.se_has_extra_res
+    se_res_masks = scratch.se_res_masks
+    fixed_res_masks: NDArray[np.uint64] | None = None
+
+    for i, se in enumerate(solution.events):
+        ev_i = ev_map[se.event_ref]
+        se_ev_idx[i] = ev_i
+        t_ref = se.time_ref
+        d = se.duration
+        if t_ref is None or d is None or d <= 0:
+            se_start_pos[i] = -1
+            se_dur[i] = 0
+            se_has_extra[i] = 0
+            if t_ref is None and se.resources:
+                ev_def = static.events_by_id[se.event_ref]
+                if ev_def.time_ref is not None:
+                    if fixed_res_masks is None:
+                        fixed_res_masks = static.base_fixed_res_masks.copy()
+                    f_start = t_pos[ev_def.time_ref]
+                    f_end = min(static.n_times, f_start + ev_def.duration)
+                    for sr in se.resources:
+                        r_i = res_map.get(sr.resource_ref)
+                        if r_i is None:
+                            return None
+                        fixed_res_masks[f_start:f_end, r_i >> 6] |= np.uint64(
+                            1
+                        ) << np.uint64(r_i & 63)
+            continue
+
+        se_start_pos[i] = t_pos[t_ref]
+        se_dur[i] = d
+        if se.resources:
+            se_has_extra[i] = 1
+            se_res_masks[i, :n_words] = 0
+            for sr in se.resources:
+                r_i = res_map.get(sr.resource_ref)
+                if r_i is None:
+                    return None
+                se_res_masks[i, r_i >> 6] |= np.uint64(1) << np.uint64(r_i & 63)
+        else:
+            se_has_extra[i] = 0
+
+    if fixed_res_masks is None:
+        fixed_res_masks = static.base_fixed_res_masks
+
+    n_movable, n_violating = _kempe_build_board_njit(
+        n_se,
+        static.n_times,
+        n_words,
+        max_dur,
+        se_ev_idx,
+        se_start_pos,
+        se_dur,
+        se_has_extra,
+        static.ev_fixed_res_masks,
+        se_res_masks,
+        fixed_res_masks,
+        static.watched_res_mask,
+        static.pref_row_of_ev_dur,
+        scratch.pref_row_of_se,
+        static.pref_table,
+        scratch.movable,
+        scratch.slot_counts,
+        scratch.slot_offsets,
+        scratch.slot_cursor,
+        scratch.slot_flat,
+        scratch.violating,
+        scratch.se_has_res,
+    )
+    if n_movable < 2:
+        raise ValueError("fewer than 2 events at the chosen times are eligible to swap")
+
+    if n_violating > 0 and rng.random() < _DEFECT_KEMPE_PROBABILITY:
+        repaired = _pick_defect_kempe_fast(
+            solution, static, fixed_res_masks, scratch, n_violating, rng
+        )
+        if repaired is not None:
+            return repaired
+
+    return _pick_general_kempe_fast(
+        solution, static, fixed_res_masks, scratch, n_movable, rng
+    )
+
+
 def kempe_chain_move(
     instance: Instance, solution: Solution, rng: random.Random
 ) -> Solution:
@@ -693,6 +1470,11 @@ def kempe_chain_move(
     while preserving feasibility."""
     if len(instance.times) < 2:
         raise ValueError("instance has fewer than 2 times to build a Kempe chain")
+    static = _kempe_instance_data(_register_instance(instance))
+    fast_result = _kempe_chain_fast(instance, solution, static, rng)
+    if fast_result is not None:
+        return fast_result
+
     board = _build_kempe_board(instance, solution)
     if len(board.movable) < 2:
         raise ValueError("fewer than 2 events at the chosen times are eligible to swap")
@@ -770,7 +1552,8 @@ def split_resize_move(
     Raises ValueError if the solution has no events with duration > 1."""
     _split_duration_bounds, _split_durations = _get_split_helpers()
 
-    event_by_id = {e.id: e for e in instance.events}
+    data = _move_data(instance)
+    event_by_id = data.events_by_id
 
     groups: dict[str, list[SolutionEvent]] = {}
     for se in solution.events:
@@ -796,10 +1579,11 @@ def split_resize_move(
     new_max_d = rng.randint(min_d, max_d)
     new_durations = _split_durations(event_def.duration, min_d, new_max_d)
 
+    all_times = data.all_time_ids
     new_pieces: list[SolutionEvent] = []
     for dur in new_durations:
         cands = valid_start_time_ids(instance, dur)
-        time_ref = rng.choice(cands) if cands else rng.choice(instance.times).id
+        time_ref = rng.choice(cands) if cands else rng.choice(all_times)
         new_pieces.append(
             SolutionEvent(event_ref=event_ref, time_ref=time_ref, duration=dur)
         )
