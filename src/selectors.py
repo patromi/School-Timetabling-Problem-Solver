@@ -417,9 +417,15 @@ class DiscountedUCBSelector(UCBSelector):
     def add_heuristic(
         self, heuristic: Heuristic, initial_q: float | None = None
     ) -> None:
+        # The prior follows the Q that UCBSelector.add_heuristic chose (an
+        # explicit/mapped value, else the best Q tried in the state). Seeding
+        # it with the fixed initial_q (0.5, weight _PRIOR_WEIGHT) instead made
+        # the report show ~0.1 while selection saw 0.5: a useless LLM
+        # heuristic took ~22 of the next 100 calls in each state (15.12.2026).
         super().add_heuristic(heuristic, initial_q=initial_q)
         for s in self._all_states:
-            self._seed_discounted_slot((s, heuristic.id), heuristic.id, initial_q)
+            key = (s, heuristic.id)
+            self._seed_discounted_slot(key, heuristic.id, self._stats[key][0])
 
     def snapshot(self) -> dict[str, Any]:
         states: dict[str, dict[str, Any]] = {}

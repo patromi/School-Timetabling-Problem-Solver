@@ -9,9 +9,11 @@ Retrieval priority:
   1. If the solution is infeasible, pick the KB entry for the constraint
      type that contributes the most hard-violation cost (summed over all
      constraints of that type).
-  2. If feasible but highly stagnant (> STAGNATION_HIGH_THRESHOLD iterations),
-     return the diversification entry.
-  3. If feasible and moderately stagnant, return the soft-improvement entry.
+  2. If feasible, pick the KB entry for the soft constraint type with the
+     highest total cost (what is left between the plan and the optimum).
+  3. Feasible with no KB entry for that type: the diversification entry when
+     highly stagnant (>= STAGNATION_HIGH_THRESHOLD iterations), else the
+     soft-improvement entry.
 """
 
 from pathlib import Path
@@ -40,11 +42,14 @@ _CONSTRAINT_TO_KB: list[tuple[str, str]] = [
 ]
 
 
-def _dominant_hard_type(
+def _dominant_type(
     instance: Instance,
     constraint_costs: tuple[int, ...],
+    *,
+    required: bool,
 ) -> str | None:
-    """Constraint type with the highest total Required cost, or None.
+    """Constraint type with the highest total cost among the Required
+    (`required=True`) or the soft constraints, or None.
 
     Summed per type, not taken from the single costliest constraint: an
     instance often has one AvoidUnavailableTimes constraint per teacher, so
@@ -52,11 +57,24 @@ def _dominant_hard_type(
     single SpreadEvents constraint worth 22 won."""
     totals: dict[str, int] = {}
     for constraint, cost in zip(instance.constraints, constraint_costs, strict=True):
-        if constraint.required and cost > 0:
+        if constraint.required == required and cost > 0:
             totals[constraint.type] = totals.get(constraint.type, 0) + cost
     if not totals:
         return None
     return max(totals, key=lambda t: totals[t])
+
+
+def _dominant_hard_type(
+    instance: Instance, constraint_costs: tuple[int, ...]
+) -> str | None:
+    return _dominant_type(instance, constraint_costs, required=True)
+
+
+def _kb_for_type(constraint_type: str | None) -> str | None:
+    for mapped_type, kb_file in _CONSTRAINT_TO_KB:
+        if constraint_type == mapped_type:
+            return _load(kb_file)
+    return None
 
 
 def _load(filename: str) -> str | None:
@@ -79,16 +97,18 @@ def retrieve(
         return ""
 
     if infeasibility > 0:
-        dominant = _dominant_hard_type(instance, constraint_costs)
-        if dominant is not None:
-            for constraint_type, kb_file in _CONSTRAINT_TO_KB:
-                if dominant == constraint_type:
-                    text = _load(kb_file)
-                    if text:
-                        return text
+        text = _kb_for_type(_dominant_hard_type(instance, constraint_costs))
+        if text:
+            return text
         # Fallback: no specific KB entry found for the dominant constraint
         fallback = _load("avoid_clashes_repair.md")
         return fallback or ""
+
+    # feasible: aim at the soft constraint type that holds most of the gap
+    # to the optimum (e.g. LimitIdleTimes on BR-SA-00, GR-PA-08)
+    text = _kb_for_type(_dominant_type(instance, constraint_costs, required=False))
+    if text:
+        return text
 
     if stagnant_iterations >= STAGNATION_HIGH_THRESHOLD:
         text = _load("diversification.md")

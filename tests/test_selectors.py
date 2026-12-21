@@ -482,3 +482,46 @@ def test_discounted_ucb_respects_initial_q_map_prior() -> None:
     sel.update(H[1], 0.0, state=state)
 
     assert sel.select(pool, rng, state=state) is H[1]
+
+
+def test_discounted_ucb_add_heuristic_mid_run_starts_at_best_tried_q() -> None:
+    # Jak w UCBSelector: nowa heurystyka (LLM) startuje w stanie z najlepszym
+    # Q wypróbowanych heurystyk, a nie ze stałym 0.5 o wadze _PRIOR_WEIGHT.
+    # Przed poprawką raport (_stats) pokazywał 0.10, a wybór liczył się z 0.5:
+    # bezużyteczna heurystyka brała ~22 ze 100 kolejnych wywołań (15.12.2026).
+    sel = DiscountedUCBSelector()
+    good, bad = _dummy_heuristic("good"), _dummy_heuristic("bad")
+    rng = random.Random(0)
+    state: SolverState = (0, 2)
+    for _ in range(3000):
+        h = sel.select([good, bad], rng, state=state)
+        sel.update(h, 0.1 if h is good else 0.0, state=state)
+    best_q = sel._disc_r[(state, good.id)] / sel._disc_n[(state, good.id)]
+
+    new = _dummy_heuristic("llm_new")
+    sel.add_heuristic(new)
+
+    key = (state, new.id)
+    assert sel._disc_r[key] / sel._disc_n[key] == pytest.approx(best_q)
+    assert sel._stats[key][0] == pytest.approx(best_q)
+    # stan bez wypróbowanych heurystyk: stałe initial_q jak wcześniej
+    assert sel._disc_r[((1, 0), new.id)] / sel._disc_n[((1, 0), new.id)] == 0.5
+
+
+def test_discounted_ucb_useless_new_heuristic_takes_few_calls() -> None:
+    sel = DiscountedUCBSelector()
+    good, bad = _dummy_heuristic("good"), _dummy_heuristic("bad")
+    rng = random.Random(0)
+    state: SolverState = (0, 2)
+    for _ in range(3000):
+        h = sel.select([good, bad], rng, state=state)
+        sel.update(h, 0.1 if h is good else 0.0, state=state)
+    new = _dummy_heuristic("llm_new")
+    sel.add_heuristic(new)
+    pool = [good, bad, new]
+    calls = 0
+    for _ in range(100):
+        h = sel.select(pool, rng, state=state)
+        sel.update(h, 0.1 if h is good else 0.0, state=state)
+        calls += h is new
+    assert calls <= 5

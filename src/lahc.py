@@ -20,6 +20,7 @@ from src.incremental import (
     Transaction,
     total_probes_done,
 )
+from src.llm.fragment import MEMORY_MIN_CALLS, ChooserRecord, select_memory
 from src.llm.guard import GuardedApply, LLMHeuristicFailure
 from src.llm.pool import (
     DEFAULT_N_CANDIDATES,
@@ -92,6 +93,40 @@ def selector_reward(
 
 # LLM fires after this many idle_limit multiples without a new best.
 _LLM_TRIGGER_MULTIPLIER = 3
+# An LLM heuristic with no improving candidate (candidate cost < current
+# cost) in this many calls is removed from the pool: the tuned UCB spreads
+# calls almost evenly (all Q close), so a useless heuristic would otherwise
+# keep about 1/|pool| of the budget until the end (07.12.2026).
+LLM_PRUNE_CALLS = 300
+# The LLM is not called when less than this fraction of the budget
+# (iterations or seconds) is left: generating takes minutes and a heuristic
+# that joins at the very end is barely used (BR-SA-00, a call at iteration
+# 48 103 of 50 000, 15.12.2026).
+LLM_MIN_REMAINING = 0.1
+
+
+def _resets_llm_stagnation(old_best_cost: int, new_best_cost: int) -> bool:
+    """Whether a new best restarts the LLM stagnation count.
+
+    While the best plan is infeasible only fewer hard violations count: a
+    soft-only gain at the same hard cost used to reset it, so a run stuck
+    at 1 hard violation never called the LLM (BR-SA-00 seed 2: soft 127 ->
+    76 at 1 violation, no call in 50 000 iterations, 15.12.2026). Once
+    feasible, every new best counts, as before."""
+    new_hard = new_best_cost // INFEASIBILITY_WEIGHT
+    return new_hard == 0 or new_hard < old_best_cost // INFEASIBILITY_WEIGHT
+
+
+def _budget_left(
+    step: int, max_iterations: int, elapsed_s: float, max_seconds: float | None
+) -> float:
+    """Fraction of the run's budget still left: the smaller of the iteration
+    and the time budget."""
+    left = 1.0 - step / max_iterations
+    if max_seconds is not None:
+        left = min(left, 1.0 - elapsed_s / max_seconds)
+    return max(0.0, left)
+
 
 # Operators the solver itself fires on stagnation (see the idle_limit
 # branch). By default the selector is not offered them as ordinary moves:
@@ -125,6 +160,9 @@ class RunStats:
     # result; see src.llm.guard) and heuristics removed after too many
     llm_runtime_errors: int = 0
     llm_heuristics_dropped: int = 0
+    # LLM heuristics removed for having no improving candidate in
+    # LLM_PRUNE_CALLS calls
+    llm_unproductive_dropped: int = 0
     # LLM move operators (src.llm.operator): calls, calls whose candidate
     # improved the current solution, calls that failed (no valid move, LLM
     # error, broken result)
@@ -194,9 +232,10 @@ def _run_llm_trigger(
     llm_stats: GenerationStats,
     seed: int | None,
     trigger_idx: int,
+    memory: list[tuple[str, ChooserRecord]] | None = None,
 ) -> tuple[list[Heuristic], int, int]:
     """Fire the LLM generator; return (new_heuristics, updated_last_step,
-    updated_trigger_idx)."""
+    updated_trigger_idx). `memory`: see maybe_generate (None = off)."""
     c_costs = (
         evaluator.constraint_costs()
         if evaluator is not None
@@ -221,6 +260,7 @@ def _run_llm_trigger(
         n_candidates=llm_n_candidates,
         seed=seed,
         trigger_idx=trigger_idx,
+        memory=memory,
     )
 
 
@@ -335,6 +375,12 @@ def run_lahc(  # noqa: C901 — solver loop; complexity is inherent to the algor
     llm_n_candidates: int = DEFAULT_N_CANDIDATES,
     llm_stats: GenerationStats | None = None,
     llm_operators: list[Heuristic] | None = None,
+    llm_on_feasible: bool = False,
+    llm_feasible_period: int | None = None,
+    llm_prune_calls: int | None = LLM_PRUNE_CALLS,
+    llm_min_remaining: float = LLM_MIN_REMAINING,
+    llm_memory: bool = False,
+    llm_memory_min_calls: int = MEMORY_MIN_CALLS,
     seed: int | None = None,
     trace_collector: TraceCollector | None = None,
 ) -> tuple[Solution, int]:
@@ -410,6 +456,24 @@ def run_lahc(  # noqa: C901 — solver loop; complexity is inherent to the algor
     are appended to the pool and registered with the UCB selector.
     `llm_stats` is updated in-place so the caller can inspect acceptance
     rates after the run.
+
+    Two more synchronisation points aim the LLM at the soft cost, where the
+    tuned solver stalls near the end while still finding rare tiny bests
+    (so the stagnation trigger may never fire): `llm_on_feasible` fires the
+    LLM once when the best solution first has no hard violation, and
+    `llm_feasible_period` fires it every that many iterations while the best
+    solution is feasible. An LLM heuristic is removed when a window of
+    `llm_prune_calls` of its calls has no improving candidate (None keeps
+    every heuristic); the windows follow one another, so early improvements
+    do not protect it for the rest of the run. No trigger fires once less
+    than `llm_min_remaining` of the budget is left. While the best plan is
+    infeasible, only fewer hard violations restart the stagnation trigger.
+
+    With `llm_memory` (fragment variants "frag"/"seed") the loop counts, for
+    every LLM fragment chooser, its calls (failed ones too), improving
+    candidates and summed cost decrease, and from the second LLM call on the
+    prompt shows the best, the worst (each with at least
+    `llm_memory_min_calls` calls) and the latest chooser of this run.
 
     Time spent in the LLM generator (the LLM calls and the validation of
     the code they return) is left out of the search clock: `max_seconds`,
@@ -517,6 +581,34 @@ def run_lahc(  # noqa: C901 — solver loop; complexity is inherent to the algor
     _llm_last_step = -LLM_COOLDOWN_ITERATIONS
     # counts actual LLM invocations (past cooldown); used as replay key
     _llm_trigger_idx = 0
+    # a feasibility synchronisation point is pending (llm_on_feasible,
+    # llm_feasible_period); step of the last LLM firing
+    _llm_due = False
+    _llm_fired_step = 0
+    # per LLM heuristic: calls and improving candidates in the current window
+    # of llm_prune_calls calls
+    _llm_calls: dict[str, int] = {}
+    _llm_improving: dict[str, int] = {}
+    # llm_memory: per LLM heuristic with code (fragment choosers), in the
+    # order they joined: [calls incl. failed, improving, sum of decreases]
+    _mem_stats: dict[str, list[int]] = {}
+    _mem_code: dict[str, str] = {}
+
+    def memory_now() -> list[tuple[str, ChooserRecord]] | None:
+        if not llm_memory:
+            return None
+        records = [
+            ChooserRecord(
+                h_id=h_id,
+                code=_mem_code[h_id],
+                calls=st[0],
+                improved=st[1],
+                gain=st[2],
+                order=order,
+            )
+            for order, (h_id, st) in enumerate(_mem_stats.items())
+        ]
+        return select_memory(records, min_calls=llm_memory_min_calls)
 
     def solver_state_now() -> SolverState:
         hard_bucket = 1 if current_cost // INFEASIBILITY_WEIGHT == 0 else 0
@@ -620,7 +712,22 @@ def run_lahc(  # noqa: C901 — solver loop; complexity is inherent to the algor
                     perturbation_tier = 1 if perturbation_tier == 0 else 0
 
         # --- LLM trigger (fires independently of perturbation) ---
-        if (llm_enabled or llm_operators) and _llm_stagnant >= _llm_trigger:
+        if (
+            llm_feasible_period
+            and best_cost // INFEASIBILITY_WEIGHT == 0
+            and step - _llm_fired_step >= llm_feasible_period
+        ):
+            _llm_due = True
+        if (
+            (llm_enabled or llm_operators)
+            and (_llm_stagnant >= _llm_trigger or _llm_due)
+            and _budget_left(
+                step, max_iterations, time.monotonic() - t_start, max_seconds
+            )
+            >= llm_min_remaining
+        ):
+            _llm_due = False
+            _llm_fired_step = step
             llm_started = time.monotonic()
             new_heuristics: list[Heuristic] = []
             if llm_enabled:
@@ -640,6 +747,7 @@ def run_lahc(  # noqa: C901 — solver loop; complexity is inherent to the algor
                     llm_stats=_llm_stats,
                     seed=seed,
                     trigger_idx=_llm_trigger_idx,
+                    memory=memory_now(),
                 )
             if llm_operators:
                 prev_best = best_cost
@@ -689,6 +797,11 @@ def run_lahc(  # noqa: C901 — solver loop; complexity is inherent to the algor
             if callable(pause):
                 pause(llm_spent)
             pool.extend(new_heuristics)
+            if llm_memory:
+                for h in new_heuristics:
+                    if h.code is not None and h.id not in _mem_stats:
+                        _mem_stats[h.id] = [0, 0, 0]
+                        _mem_code[h.id] = h.code
             # LLM heuristics are non-perturbation; add them to selectable
             if not select_perturbations:
                 selectable.extend(new_heuristics)
@@ -746,9 +859,13 @@ def run_lahc(  # noqa: C901 — solver loop; complexity is inherent to the algor
             stagnant_iterations += 1
             _llm_stagnant += 1
             move_failed = True
+            if heuristic.id in _mem_stats:
+                _mem_stats[heuristic.id][0] += 1
             if isinstance(exc, LLMHeuristicFailure):
                 run_stats.llm_runtime_errors += 1
-                guarded = heuristic.apply
+                guarded = (
+                    heuristic.guard if heuristic.guard is not None else heuristic.apply
+                )
                 if isinstance(guarded, GuardedApply) and guarded.disabled:
                     run_stats.llm_heuristics_dropped += 1
                     if heuristic in pool:
@@ -777,6 +894,18 @@ def run_lahc(  # noqa: C901 — solver loop; complexity is inherent to the algor
 
             accepted = criterion.accepts(current_cost, candidate_cost, rng, step)
             cost_change = candidate_cost - current_cost
+            if heuristic.id in _mem_stats:
+                mem = _mem_stats[heuristic.id]
+                mem[0] += 1
+                if cost_change < 0:
+                    mem[1] += 1
+                    mem[2] -= cost_change
+            if llm_prune_calls and heuristic.source != "manual":
+                _llm_calls[heuristic.id] = _llm_calls.get(heuristic.id, 0) + 1
+                if cost_change < 0:
+                    _llm_improving[heuristic.id] = (
+                        _llm_improving.get(heuristic.id, 0) + 1
+                    )
 
             reward = selector_reward(
                 candidate_cost, current_cost, best_cost, eff_reward_mode, _BEST_BONUS
@@ -810,6 +939,7 @@ def run_lahc(  # noqa: C901 — solver loop; complexity is inherent to the algor
                         run_stats.first_feasible_elapsed_s = (
                             run_stats.last_improvement_elapsed_s
                         )
+                        _llm_due = _llm_due or llm_on_feasible
                     if logger is not None:
                         logger.log_new_best(
                             step=step,
@@ -822,7 +952,8 @@ def run_lahc(  # noqa: C901 — solver loop; complexity is inherent to the algor
                         )
                     if best_cost <= progress_reference * (1 - min_relative_improvement):
                         stagnant_iterations = 0
-                        _llm_stagnant = 0
+                        if _resets_llm_stagnation(old_best_cost, best_cost):
+                            _llm_stagnant = 0
                         progress_reference = best_cost
                         perturbation_tier = 0
                     if open_perturbation is not None:
@@ -859,6 +990,33 @@ def run_lahc(  # noqa: C901 — solver loop; complexity is inherent to the algor
                         best_cost=best_cost,
                     )
                 )
+            if (
+                llm_prune_calls
+                and heuristic.source != "manual"
+                and _llm_calls.get(heuristic.id, 0) >= llm_prune_calls
+                and _llm_improving.get(heuristic.id, 0) > 0
+            ):
+                # the window had an improving candidate: start the next one
+                # (llm_1105 kept 7% of the budget on 2 early gains, 15.12.2026)
+                _llm_calls[heuristic.id] = 0
+                _llm_improving[heuristic.id] = 0
+            if (
+                llm_prune_calls
+                and heuristic.source != "manual"
+                and _llm_calls.get(heuristic.id, 0) >= llm_prune_calls
+                and _llm_improving.get(heuristic.id, 0) == 0
+                and heuristic in pool
+            ):
+                pool.remove(heuristic)
+                if heuristic in selectable:
+                    selectable.remove(heuristic)
+                run_stats.llm_unproductive_dropped += 1
+                if logger is not None:
+                    logger.log_llm_pool_drop(
+                        step=step,
+                        h_id=heuristic.id,
+                        error=f"no improving candidate in {llm_prune_calls} calls",
+                    )
             if isinstance(selector, UCBSelector) and len(pool) > selector.pool_limit:
                 to_remove = selector.try_remove_weakest(pool)
                 if to_remove is not None:

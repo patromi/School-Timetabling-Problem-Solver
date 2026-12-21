@@ -29,9 +29,10 @@ import random
 import signal
 import sys
 import threading
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from types import FrameType
+from typing import Any
 
 from src.heuristics import Heuristic
 from src.llm.sandbox import ApplyFn, structure_error
@@ -104,8 +105,13 @@ class GuardedApply:
         fn: ApplyFn,
         time_limit_s: float | None = DEFAULT_TIME_LIMIT_S,
         max_errors: int = DEFAULT_MAX_ERRORS,
+        check: Callable[[Instance, Solution, object], str | None] = structure_error,
     ) -> None:
+        """`check(instance, input, result)` says why a result is invalid, or
+        None; the default checks a candidate solution, src.llm.fragment
+        passes one for a list of event indices."""
         self.fn = fn
+        self.check = check
         self.time_limit_s = time_limit_s
         self.max_errors = max_errors
         self.errors = 0
@@ -121,7 +127,7 @@ class GuardedApply:
 
     def __call__(
         self, solution: Solution, instance: Instance, rng: random.Random
-    ) -> Solution:
+    ) -> Any:  # noqa: ANN401 — a Solution, or a fragment with a custom `check`
         if self.disabled:
             raise LLMHeuristicFailure(f"disabled after {self.errors} errors")
         work = copy_solution(solution)
@@ -136,7 +142,7 @@ class GuardedApply:
             raise  # the contract's "no move possible"
         except Exception as exc:  # any bug in generated code
             raise self._fail(f"{type(exc).__name__}: {exc}"[:300]) from None
-        error = structure_error(instance, solution, result)
+        error = self.check(instance, solution, result)
         if error is not None:
             raise self._fail(error)
         return result
