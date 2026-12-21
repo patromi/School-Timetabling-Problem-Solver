@@ -12,6 +12,7 @@ Two uses of the same rules:
 Neither changes any time or duration."""
 
 import random
+import threading
 from dataclasses import dataclass, replace
 
 from src.evaluator_ref import _events_in_applies_to, _resources_in_applies_to
@@ -253,6 +254,118 @@ def _book_slots(
     return slots, booked
 
 
+class _Booking:
+    """Cell claims of one plan, kept between calls of `repair_resource`.
+
+    Row i describes exactly the object `encoded[i]`: its free slots, which
+    cells they and the event's preassigned resources take. A move shares every
+    solution event it does not change, so on the next call an identity check
+    finds the few rows to redo (holding the object keeps its id from being
+    reused). The counts then equal what `_book_slots` gives for the plan."""
+
+    def __init__(self, data: _RoomData) -> None:
+        self.data = data
+        self.encoded: list[SolutionEvent | None] = []
+        self.rows: list[tuple[list[tuple[int, list[_Cell]]], list[_Cell]]] = []
+        self.booked: dict[_Cell, int] = dict.fromkeys(data.unavailable, 1)
+        self.owners: dict[_Cell, set[tuple[int, int]]] = {}
+        self.over: set[_Cell] = {c for c, n in self.booked.items() if n > 1}
+        self.unsuitable: set[tuple[int, int]] = set()
+        self.absent: frozenset[str] = frozenset()
+
+    def _claim(self, cell: _Cell, step: int) -> None:
+        n = self.booked.get(cell, 0) + step
+        self.booked[cell] = n
+        if n > 1:
+            self.over.add(cell)
+        else:
+            self.over.discard(cell)
+
+    def _set_row(self, i: int, se: SolutionEvent | None) -> None:
+        slots, fixed = self.rows[i]
+        for k, cells in slots:
+            self.unsuitable.discard((i, k))
+            for cell in cells:
+                self._claim(cell, -1)
+                self.owners[cell].discard((i, k))
+        for cell in fixed:
+            self._claim(cell, -1)
+        self.encoded[i] = se
+        self.rows[i] = ([], [])
+        if se is None:
+            return
+        data = self.data
+        span = _span(data, se)
+        fixed = [(r, t) for r in data.fixed[se.event_ref] for t in span]
+        slots = []
+        for k, sr in enumerate(se.resources):
+            key = (se.event_ref, sr.role)
+            if key not in data.candidates:
+                continue
+            cells = [(sr.resource_ref, t) for t in span]
+            slots.append((k, cells))
+            for cell in cells:
+                self._claim(cell, 1)
+                self.owners.setdefault(cell, set()).add((i, k))
+            if span and sr.resource_ref not in data.allowed[key]:
+                self.unsuitable.add((i, k))
+        for cell in fixed:
+            self._claim(cell, 1)
+        self.rows[i] = (slots, fixed)
+
+    def _set_absent(self, absent: frozenset[str]) -> None:
+        """Fully preassigned events have no solution entry, so they take
+        their cells for the whole plan."""
+        for step, events in ((-1, self.absent - absent), (1, absent - self.absent)):
+            for event_id in events:
+                whole = SolutionEvent(event_ref=event_id)
+                for r in self.data.fixed[event_id]:
+                    for t in _span(self.data, whole):
+                        self._claim((r, t), step)
+        self.absent = absent
+
+    def update(self, solution: Solution) -> None:
+        events = solution.events
+        n = len(events)
+        while len(self.encoded) > n:
+            self._set_row(len(self.encoded) - 1, None)
+            self.encoded.pop()
+            self.rows.pop()
+        while len(self.encoded) < n:
+            self.encoded.append(None)
+            self.rows.append(([], []))
+        changed = False
+        for i, se in enumerate(events):
+            if self.encoded[i] is not se:
+                self._set_row(i, se)
+                changed = True
+        if changed or not self.encoded:
+            present = {se.event_ref for se in events}
+            self._set_absent(
+                frozenset(
+                    e for e, rs in self.data.fixed.items() if rs and e not in present
+                )
+            )
+
+    def wrong(self) -> list[tuple[int, int]]:
+        """The slots `_repair_resource_reference` finds wrong, in its order."""
+        found = set(self.unsuitable)
+        for cell in self.over:
+            found |= self.owners.get(cell, set())
+        return sorted(found)
+
+
+_BOOKING = threading.local()
+
+
+def _booking(data: _RoomData) -> _Booking:
+    booking: _Booking | None = getattr(_BOOKING, "booking", None)
+    if booking is None or booking.data is not data:
+        booking = _Booking(data)
+        _BOOKING.booking = booking
+    return booking
+
+
 def repair_resource(
     solution: Solution, instance: Instance, rng: random.Random
 ) -> Solution:
@@ -260,7 +373,43 @@ def repair_resource(
     PreferResources, unavailable, or booked twice -- and gives it the
     resource of the same type with the fewest such faults (ties at random).
 
+    The same choice as `_repair_resource_reference`, with the cell claims
+    kept between calls and redone only for the events that changed.
+
     Raises ValueError if no slot is wrong."""
+    data = _room_data(instance)
+    booking = _booking(data)
+    booking.update(solution)
+    wrong = booking.wrong()
+    if not wrong:
+        raise ValueError("every free resource slot has a suitable, free resource")
+
+    i, k = rng.choice(wrong)
+    event = solution.events[i]
+    slot = event.resources[k]
+    span = _span(data, event)
+    allowed = data.allowed[event.event_ref, slot.role]
+    booked = booking.booked
+    counts = {
+        r: sum(booked.get((r, t), 0) for t in span) + (0 if r in allowed else len(span))
+        for r in data.candidates[event.event_ref, slot.role]
+        if r != slot.resource_ref
+    }
+    if not counts:
+        raise ValueError("the slot's resource type has no alternative")
+    fewest = min(counts.values())
+    best = rng.choice([r for r, n in counts.items() if n == fewest])
+    events = list(solution.events)
+    events[i] = _with_resource(event, k, best)
+    return replace(solution, events=events)
+
+
+def _repair_resource_reference(
+    solution: Solution, instance: Instance, rng: random.Random
+) -> Solution:
+    """`repair_resource` that books every cell from scratch on each call: the
+    plain statement of the rule, kept as the reference the faster version is
+    tested against."""
     data = _room_data(instance)
     slots, booked = _book_slots(data, solution)
 

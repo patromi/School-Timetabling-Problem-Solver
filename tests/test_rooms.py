@@ -6,7 +6,7 @@ from functools import cache
 from pathlib import Path
 
 import pytest
-from src import moves
+from src import moves, rooms
 from src.construct import build_greedy, build_initial
 from src.evaluator_ref import evaluate_constraint_costs, evaluate_cost_components
 from src.heuristics import MANUAL_HEURISTICS
@@ -247,6 +247,48 @@ def _python_kempe(
         if repaired is not None:
             return repaired
     return moves._pick_general_kempe_chain(board, rng)
+
+
+@pytest.mark.parametrize("instance_id", [*NL, "DK-VG-09", "UK-SP-06"])
+def test_repair_resource_matches_the_reference_along_a_walk(instance_id: str) -> None:
+    """The kept booking must give the reference's move on every call: along a
+    walk of its own moves mixed with time, split and room moves, and when the
+    caller switches to another plan or another instance and back."""
+    instance = _archive()[instance_id]
+    other = _archive()["NL-KP-03" if instance_id != "NL-KP-03" else "NL-KP-05"]
+    other_plan = build_greedy(other, random.Random(0))
+    solution = build_initial(instance, random.Random(0))
+    side = solution
+    rng = random.Random(5)
+    pool = [kempe_chain_move, split_resize_move, moves.time_reassign_move]
+    pool += [moves.resource_reassign_move]
+    for step in range(150):
+        seed = rng.randrange(10**9)
+        try:
+            ref = rooms._repair_resource_reference(
+                solution, instance, random.Random(seed)
+            )
+        except ValueError:
+            ref = None
+        try:
+            got = repair_resource(solution, instance, random.Random(seed))
+        except ValueError:
+            got = None
+        assert got == ref, step
+        if step % 25 == 7:
+            for plan in (side, solution):  # another plan, then back
+                assert repair_resource(plan, instance, random.Random(1)) == (
+                    rooms._repair_resource_reference(plan, instance, random.Random(1))
+                )
+        if step % 40 == 11:
+            repair_resource(other_plan, other, random.Random(2))
+        if got is not None and step % 2 == 0:
+            solution = got
+        else:
+            try:
+                solution = rng.choice(pool)(instance, solution, rng)
+            except ValueError:
+                pass
 
 
 def test_repair_resource_joins_the_pool_only_where_rooms_are_free() -> None:
