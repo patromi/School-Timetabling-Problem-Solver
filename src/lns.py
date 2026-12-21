@@ -55,7 +55,9 @@ from src.evaluator_ref.occurrences import _resource_point_counts
 from src.heuristics import Heuristic
 from src.incremental import IncrementalEvaluator
 from src.llm.helpers import event_resource_ids, movable_event_indices
+from src.lns_numba import choose_resource_day_fragment, plan_arrays, rebuild_numba
 from src.model import Instance, Solution
+from src.numba_eval import NumbaIncrementalEvaluator
 
 # Rebuild budget, so one call stays cheap on every instance: DFS nodes (every
 # start time whose bound is computed, every placement, every complete plan)
@@ -233,29 +235,8 @@ def resource_day_fragment(
     `max_events` pieces are cut down to a random subset of that size."""
 
     def choose(solution: Solution, instance: Instance, rng: random.Random) -> list[int]:
-        bound = _bound_for(instance)
-        busy = busy_positions(instance, solution)
-        candidates = sorted(bound.terms) or sorted(busy)
-        if not candidates:
-            return []
-        weights = [bound.resource_cost(r, busy.get(r, set())) + 1 for r in candidates]
-        chosen: set[str] = set()
-        for _ in range(min(n_resources, len(candidates)) * 4):  # draws with replacement
-            chosen.add(rng.choices(candidates, weights)[0])
-            if len(chosen) == min(n_resources, len(candidates)):
-                break
-        day_of = _day_of(instance)
-        all_days = sorted(set(day_of.values()))
-        days = set(rng.sample(all_days, min(n_days, len(all_days))))
-        fragment = [
-            k
-            for k in movable_events(instance, solution)
-            if day_of[solution.events[k].time_ref] in days  # type: ignore[index]
-            and chosen & set(event_resource_ids(instance, solution.events[k]))
-        ]
-        if len(fragment) > max_events:
-            fragment = sorted(rng.sample(fragment, max_events))
-        return fragment
+        plan = plan_arrays(instance, solution, _bound_for(instance))
+        return choose_resource_day_fragment(plan, rng, n_resources, n_days, max_events)
 
     return choose
 
@@ -503,11 +484,28 @@ def rebuild(  # noqa: C901 — one DFS with its bookkeeping
     The pieces may start in `days` (Day group ids) together with the days
     they occupy now; by default only the latter. `prune=False` turns the
     bound off (for tests: the same best cost must come out, only slower).
+
+    With the solver's Numba evaluator the search runs in src.lns_numba; the
+    code below is the reference it must match exactly (result, stats and
+    draws from `rng`: tests/test_lns_numba.py).
     """
     if not fragment:
         return None
     stats = stats if stats is not None else Counter()
     bound = _bound_for(instance)
+    if isinstance(evaluator, NumbaIncrementalEvaluator):
+        return rebuild_numba(
+            solution,
+            rng,
+            fragment,
+            evaluator,
+            plan_arrays(instance, solution, bound),
+            max_nodes,
+            max_leaves,
+            stats,
+            prune,
+            days or frozenset(),
+        )
     pos = _positions(instance)
     day_of = _day_of(instance)
     times = [t.id for t in instance.times]

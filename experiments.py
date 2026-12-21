@@ -151,6 +151,19 @@ def _init_worker(
         max_iterations=15,
         evaluation="numba",
     )
+    # compile (or load from cache) the LNS kernels too, outside the timed run
+    from src.lns import rebuild, resource_day_fragment
+    from src.numba_eval import NumbaIncrementalEvaluator
+
+    plan = build_initial(inst, rng)
+    rebuild(
+        plan,
+        inst,
+        rng,
+        resource_day_fragment()(plan, inst, rng),
+        NumbaIncrementalEvaluator(inst, plan),  # type: ignore[arg-type]
+        max_nodes=50,
+    )
 
 
 def _cost_by_type_from_costs(
