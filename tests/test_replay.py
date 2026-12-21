@@ -439,6 +439,9 @@ def test_run_lahc_second_run_uses_replay(
             idle_limit=10, llm_enabled=True,
             llm_trigger_multiplier=1, llm_n_candidates=1,
             llm_stats=stats1, seed=42,
+            # the run must reach its last triggers: the replay check below
+            # compares trigger counts, not the end-of-budget cut-off
+            llm_min_remaining=0.0,
         )
         calls_first_run = len(call_counts)
 
@@ -449,6 +452,7 @@ def test_run_lahc_second_run_uses_replay(
             idle_limit=10, llm_enabled=True,
             llm_trigger_multiplier=1, llm_n_candidates=1,
             llm_stats=stats2, seed=42,
+            llm_min_remaining=0.0,
         )
         calls_second_run = len(call_counts) - calls_first_run
 

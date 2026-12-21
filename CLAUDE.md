@@ -232,6 +232,22 @@ Pracuj etapami. Przed rozpoczęciem etapu przedstaw krótki plan plików i inter
 > otwiera 1 dzień docelowy (najmniej zajęty dla zasobów fragmentu), dokłada wyrównanych partnerów
 > LinkEvents i lekcje o wspólnych zasobach (≤ 16). `rebuild(days=...)` pozwala umieszczać lekcje
 > w dniach docelowych; dolne ograniczenie bez zmian (zostaje poprawne, test z `prune=False`).
+>
+> **Poprawki po teście LLM + `ucb-discounted` + `sa-lex` (15.12.2026, issue #97).** Test na BR-SA-00
+> (`data/results/llm_disc_salex_50k_2026-12-15/ANALIZA.md`, warm start: `..._warm_2026-12-15/`).
+> (1) `DiscountedUCBSelector.add_heuristic` zasiewa statystyki dyskontowane Q wybranym przez
+> `UCBSelector.add_heuristic` (najlepsze wypróbowane w stanie), nie stałym 0.5 o wadze 5 — wcześniej
+> raport pokazywał 0.1, a wybór widział 0.5. (2) Prompt ma sekcję „Constraint parameters”: jeden
+> przykład `params` na typ ograniczenia z instancji (R1 zgadywał `MaxDays` zamiast `Maximum`), więc
+> **klucze cache/replay promptów a/b/rag są inne niż wcześniej**. (3) Przy niewykonalnym najlepszym
+> planie licznik stagnacji LLM zeruje tylko spadek kosztu twardego (`_resets_llm_stagnation`);
+> stany UCB bez zmian. (4) LLM nie jest wołany, gdy zostało < `LLM_MIN_REMAINING` = 10% budżetu
+> (`run_lahc(llm_min_remaining=...)`). (5) Usuwanie heurystyki LLM w oknach po `LLM_PRUNE_CALLS`
+> wywołań: okno bez poprawy → usunięcie, okno z poprawą → nowe okno (wcześniej jedna poprawa
+> chroniła ją do końca). Nie zmienione (do decyzji): krok 4 walidacji przy wykonalnym wejściu
+> (bramka „nie szkodzi”, zob. docstring `validator.py`), interakcja `sa-lex` z nagrodą „poprawa
+> względem bieżącego” (plan błądzi przy T_hard ≈ 1), brak ewaluatora w sandboksie, brak limitu
+> czasu strażnika na Windows.
 
 Obecnie zaimplementowany pipeline to construct + Late Acceptance Hill Climbing (LAHC), czyli **etap
 przejściowy sprzed powyższej specyfikacji** — nie ma jeszcze selektora RL (Etap 6) ani generatora LLM

@@ -333,3 +333,24 @@ def test_constraint_helpers_resolve_courses_like_the_evaluator() -> None:
     names = sandbox.exec_namespace()
     assert names["constraint_event_refs"] is constraint_event_refs
     assert names["replace"] is __import__("dataclasses").replace
+
+
+# ── parametry ograniczeń w prompcie (15.12.2026) ─────────────────────────────
+
+
+@pytest.mark.parametrize("variant", [VARIANT_A, VARIANT_B, VARIANT_RAG])
+def test_prompt_lists_actual_constraint_params(variant: str) -> None:
+    # Bez faktycznych kluczy params R1 zgadywał "MaxDays"/"MaximumDays" (są
+    # "Minimum"/"Maximum"), warunek `if not max_days: continue` zawsze
+    # zachodził i heurystyka nic nie robiła (BR-SA-00, 15.12.2026).
+    instance = _archive()["BR-SA-00"]
+    messages = build(_diagnostic(instance, _greedy("BR-SA-00"), 0), variant)
+    user = messages[1]["content"]
+    assert "## Constraint parameters" in user
+    section = user.split("## Constraint parameters", 1)[1].split("\n## ", 1)[0]
+    line = next(x for x in section.splitlines() if "ClusterBusyTimesConstraint" in x)
+    assert "'Maximum': '1'" in line and "'Minimum': '0'" in line
+    assert "'TimeGroups': [{'reference': 'gr_Mo'}" in line
+    # każdy typ ograniczenia z instancji raz
+    for ctype in {c.type for c in instance.constraints}:
+        assert sum(x.startswith(f"  {ctype} (") for x in section.splitlines()) == 1
