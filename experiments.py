@@ -221,6 +221,9 @@ def _make_selector(selector_name: str) -> "HeuristicSelector":
         return UCBSelector(alpha=float(selector_name.removeprefix("ucb-alpha=")))
     if selector_name.startswith("ucb-c="):
         return UCBSelector(c=float(selector_name.removeprefix("ucb-c=")))
+    if selector_name == "llm-policy":
+        # 3-phase pipeline: placeholder; _run_one replaces it with LLMPolicySelector
+        return UCBSelector()
     # ucb-preprocessing is handled in _run_one (needs instance access)
     return RandomSelector()
 
@@ -281,6 +284,8 @@ def _make_acceptance(
     selector_name: str = "",
     reheat: str = "remaining",
     untuned_sa: bool = False,
+    salex_p0_hard: float | None = None,
+    salex_p0_soft: float | None = None,
 ) -> "AcceptanceCriterion":
     from src.acceptance import (
         AutoSAAcceptance,
@@ -291,11 +296,16 @@ def _make_acceptance(
     if acceptance_name == "sa-lex":
         # PR #92: two-mode SA on the (hard, soft) pair, temperatures
         # calibrated from the neighbourhood (run_lahc calls calibrate)
-        return LexicographicSAAcceptance(
-            time_budget=time_limit,
-            iteration_budget=iteration_budget,
-            reheat=reheat,
-        )
+        kwargs: dict[str, object] = {
+            "time_budget": time_limit,
+            "iteration_budget": iteration_budget,
+            "reheat": reheat,
+        }
+        if salex_p0_hard is not None:
+            kwargs["p0_hard"] = salex_p0_hard
+        if salex_p0_soft is not None:
+            kwargs["p0_soft"] = salex_p0_soft
+        return LexicographicSAAcceptance(**kwargs)  # type: ignore[arg-type]
     if acceptance_name == "lahc-L10":
         return LAHCAcceptance(10)
     if acceptance_name == "lahc-L100":
@@ -339,6 +349,10 @@ def _run_one(
     untuned_sa: bool = False,
     llm_op: str = "none",
     tuned: dict[str, Any] | None = None,
+    salex_p0_hard: float | None = None,
+    salex_p0_soft: float | None = None,
+    save_xml_dir: "str | None" = None,
+    initial_xml: "str | None" = None,
     llm_on_feasible: bool = False,
     llm_feasible_period: int | None = None,
     # None: src.lahc.LLM_PRUNE_CALLS; 0: never remove an LLM heuristic
@@ -356,7 +370,6 @@ def _run_one(
     from pathlib import Path as _Path
 
     import src.lahc as lahc_module
-
     from src.construct import build_greedy, build_initial
     from src.cost import cost_by_constraint_type
     from src.evaluator_ref import evaluate_cost_components
@@ -371,8 +384,13 @@ def _run_one(
     instance = next(i for i in instances if i.id == instance_id)
 
     rng = random.Random(seed)
-    build = build_greedy if construct == "greedy" else build_initial
-    initial = build(instance, rng)
+    if initial_xml is not None:
+        from src.parser import parse_solution_groups
+        soln_groups = parse_solution_groups(_Path(initial_xml).read_text(encoding="utf-8"))
+        initial = soln_groups[0].solutions[0]
+    else:
+        build = build_greedy if construct == "greedy" else build_initial
+        initial = build(instance, rng)
     inf0, obj0 = evaluate_cost_components(instance, initial)
 
     base_pool = [h for h in MANUAL_HEURISTICS if h.id not in exclude_heuristics]
@@ -433,6 +451,8 @@ def _run_one(
             selector_name,
             reheat,
             untuned_sa,
+            salex_p0_hard,
+            salex_p0_soft,
         )
 
     llm_enabled = llm_variant != "none"
@@ -459,44 +479,129 @@ def _run_one(
 
     t0 = time.monotonic()
     try:
-        best, _ = run_lahc(
-            instance,
-            initial,
-            rng,
-            max_iterations=iteration_budget
-            if iteration_budget is not None
-            else MAX_ITERATIONS,
-            max_seconds=None if iteration_budget is not None else time_limit,
-            selector=selector,
-            acceptance=acceptance,
-            evaluation="incremental",
-            on_progress=_on_progress,
-            progress_every=LOG_WINDOW_SIZE,
-            logger=logger,
-            idle_limit=idle_limit,
-            min_relative_improvement=MIN_RELATIVE_IMPROVEMENT,
-            select_perturbations=select_perturbations,
-            time_aware_reward=time_aware_reward,
-            # ucb-lex: UCB with the lexicographic reward (src.lahc.selector_reward)
-            reward_mode=reward_mode,
-            heuristics=base_pool,
-            perturbations=perturbations,
-            llm_enabled=llm_enabled,
-            llm_prompt_variant=llm_variant if llm_enabled else "a",
-            llm_trigger_multiplier=llm_trigger,
-            llm_stats=llm_stats,
-            llm_operators=llm_operators,
-            llm_on_feasible=llm_on_feasible,
-            llm_feasible_period=llm_feasible_period,
-            llm_prune_calls=(
-                lahc_module.LLM_PRUNE_CALLS
-                if llm_prune_calls is None
-                else (llm_prune_calls or None)
-            ),
-            llm_memory=llm_memory,
-            seed=seed,
-            stats=run_stats,
-        )
+        if selector_name == "llm-policy":
+            from src.llm.policy_induction import induce_policy
+            from src.selectors import LLMPolicySelector, UCBSelector
+            from src.trace_collector import TraceCollector
+
+            _WARM_FRAC = 0.15
+            if iteration_budget is not None:
+                _warm_iters = max(500, int(iteration_budget * _WARM_FRAC))
+                _main_iters = iteration_budget - _warm_iters
+                _warm_secs: float | None = None
+                _main_secs: float | None = None
+            else:
+                _warm_iters = MAX_ITERATIONS
+                _main_iters = MAX_ITERATIONS
+                _warm_secs = time_limit * _WARM_FRAC
+                _main_secs = time_limit * (1.0 - _WARM_FRAC)
+
+            _trace = TraceCollector()
+            _warm_acc = _make_acceptance(
+                acceptance_name,
+                _warm_secs or time_limit,
+                _warm_iters if iteration_budget is not None else None,
+                "ucb",
+                reheat,
+                untuned_sa,
+                salex_p0_hard,
+                salex_p0_soft,
+            )
+            _warm_best, _ = run_lahc(
+                instance,
+                initial,
+                rng,
+                max_iterations=_warm_iters,
+                max_seconds=_warm_secs,
+                selector=UCBSelector(),
+                acceptance=_warm_acc,
+                evaluation="incremental",
+                idle_limit=idle_limit,
+                heuristics=base_pool,
+                perturbations=perturbations,
+                select_perturbations=select_perturbations,
+                time_aware_reward=time_aware_reward,
+                reward_mode="binary",
+                trace_collector=_trace,
+                on_progress=_on_progress,
+                progress_every=LOG_WINDOW_SIZE,
+                min_relative_improvement=MIN_RELATIVE_IMPROVEMENT,
+                seed=seed,
+            )
+            _positive = _trace.positive_examples()
+            _rules = induce_policy(_positive, [h.id for h in base_pool], rng)
+            _policy_sel = LLMPolicySelector(rules=_rules, fallback=UCBSelector())
+            acceptance = _make_acceptance(
+                acceptance_name,
+                _main_secs or time_limit,
+                _main_iters if iteration_budget is not None else None,
+                "ucb",
+                reheat,
+                untuned_sa,
+                salex_p0_hard,
+                salex_p0_soft,
+            )
+            best, _ = run_lahc(
+                instance,
+                _warm_best,
+                rng,
+                max_iterations=_main_iters,
+                max_seconds=_main_secs,
+                selector=_policy_sel,
+                acceptance=acceptance,
+                evaluation="incremental",
+                idle_limit=idle_limit,
+                heuristics=base_pool,
+                perturbations=perturbations,
+                select_perturbations=select_perturbations,
+                time_aware_reward=time_aware_reward,
+                reward_mode="binary",
+                logger=logger,
+                on_progress=_on_progress,
+                progress_every=LOG_WINDOW_SIZE,
+                min_relative_improvement=MIN_RELATIVE_IMPROVEMENT,
+                seed=seed,
+                stats=run_stats,
+            )
+        else:
+            best, _ = run_lahc(
+                instance,
+                initial,
+                rng,
+                max_iterations=iteration_budget
+                if iteration_budget is not None
+                else MAX_ITERATIONS,
+                max_seconds=None if iteration_budget is not None else time_limit,
+                selector=selector,
+                acceptance=acceptance,
+                evaluation="incremental",
+                on_progress=_on_progress,
+                progress_every=LOG_WINDOW_SIZE,
+                logger=logger,
+                idle_limit=idle_limit,
+                min_relative_improvement=MIN_RELATIVE_IMPROVEMENT,
+                select_perturbations=select_perturbations,
+                time_aware_reward=time_aware_reward,
+                # ucb-lex: UCB with the lexicographic reward (src.lahc.selector_reward)
+                reward_mode=reward_mode,
+                heuristics=base_pool,
+                perturbations=perturbations,
+                llm_enabled=llm_enabled,
+                llm_prompt_variant=llm_variant if llm_enabled else "a",
+                llm_trigger_multiplier=llm_trigger,
+                llm_stats=llm_stats,
+                llm_operators=llm_operators,
+                llm_on_feasible=llm_on_feasible,
+                llm_feasible_period=llm_feasible_period,
+                llm_prune_calls=(
+                    lahc_module.LLM_PRUNE_CALLS
+                    if llm_prune_calls is None
+                    else (llm_prune_calls or None)
+                ),
+                llm_memory=llm_memory,
+                seed=seed,
+                stats=run_stats,
+            )
     finally:
         if logger is not None:
             logger.flush()
@@ -506,6 +611,19 @@ def _run_one(
     elapsed = time.monotonic() - t0
     inf1, obj1 = evaluate_cost_components(instance, best)
     gap = gap_to_lb(instance_id, inf1, obj1)
+
+    if save_xml_dir is not None and inf1 == 0:
+        from src.xml_writer import render_archive_with_solution_groups, extract_instance_archive
+        from src.model import SolutionGroup
+        xml_dir = _Path(save_xml_dir)
+        xml_dir.mkdir(parents=True, exist_ok=True)
+        xml_name = f"{instance_id}_{selector_name}_{acceptance_name}_seed{seed:02d}_obj{obj1}.xml"
+        single_xml = extract_instance_archive(archive_text, instance_id)
+        group = SolutionGroup(id=f"{selector_name}_{instance_id}_seed{seed}", solutions=[best])
+        (xml_dir / xml_name).write_text(
+            render_archive_with_solution_groups(single_xml, [group]),
+            encoding="utf-8",
+        )
 
     llm_calls = llm_stats.total_calls if llm_stats else 0
     llm_candidates_gen = llm_stats.candidates_generated if llm_stats else 0
@@ -725,6 +843,51 @@ def main() -> None:
         help=(
             "Acceptance criteria: sa lahc sa-lex (default: sa; sa-lex = two-mode "
             "lexicographic SA of PR #92; lahc is historical)"
+        ),
+    )
+    parser.add_argument(
+        "--sa-lex-p0-hard",
+        type=float,
+        default=None,
+        dest="salex_p0_hard",
+        help=(
+            "Nadpisuje p0_hard w LexicographicSAAcceptance (sa-lex). "
+            "Domyślnie None = wartość z klasy (0.25). "
+            "Użyj np. 0.40 dla instancji z bardzo wysoką gęstością kolizji."
+        ),
+    )
+    parser.add_argument(
+        "--sa-lex-p0-soft",
+        type=float,
+        default=None,
+        dest="salex_p0_soft",
+        help=(
+            "Nadpisuje p0_soft w LexicographicSAAcceptance (sa-lex). "
+            "Domyślnie None = wartość z klasy (0.30). "
+            "Użyj np. 0.50 dla instancji zdominowanych przez koszt miękki."
+        ),
+    )
+    parser.add_argument(
+        "--save-xml",
+        type=str,
+        default=None,
+        dest="save_xml",
+        metavar="DIR",
+        help=(
+            "Katalog do zapisu rozwiązań XML. Zapisuje tylko wykonalne (inf=0). "
+            "Nazwa pliku: <instance>_<selector>_<acceptance>_seed<N>_obj<M>.xml"
+        ),
+    )
+    parser.add_argument(
+        "--initial-xml",
+        type=str,
+        default=None,
+        dest="initial_xml",
+        metavar="FILE",
+        help=(
+            "Załaduj rozwiązanie startowe z pliku XML (XHSTT) zamiast budować od zera. "
+            "Wszystkie seedy zaczynają od tego samego rozwiązania. "
+            "Użyj np. z najlepszym wykonalnym wynikiem żeby budżet szedł wyłącznie na soft."
         ),
     )
     parser.add_argument("--seeds", nargs="+", type=int, default=DEFAULT_SEEDS)
@@ -1014,7 +1177,7 @@ def main() -> None:
     )
     if args.iterations is not None:
         print(f"  Limit iteracji: {args.iterations}/run  Workers: {args.workers}")
-        print(f"  Szacowany czas całkowity: nieznany (tryb iteracyjny)")
+        print("  Szacowany czas całkowity: nieznany (tryb iteracyjny)")
     else:
         print(f"  Limit czasu: {args.time_limit:.0f}s/run  Workers: {args.workers}")
         est_wall = args.time_limit * total / args.workers
@@ -1061,6 +1224,10 @@ def main() -> None:
                 args.untuned_sa,
                 llm_op,
                 tuned_configs.get(sel),
+                args.salex_p0_hard,
+                args.salex_p0_soft,
+                args.save_xml,
+                args.initial_xml,
                 args.llm_on_feasible,
                 args.llm_feasible_period,
                 args.llm_prune_calls,

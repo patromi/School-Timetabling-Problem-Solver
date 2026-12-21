@@ -1,8 +1,10 @@
 import math
 import random
+from dataclasses import dataclass, field
 from typing import Any, Protocol
 
 from src.heuristics import Heuristic
+from src.trace_collector import TraceFeatures
 
 # Discrete solver state for the contextual UCB selector.
 # (hard_violations_bucket, stagnation_bucket)
@@ -532,3 +534,92 @@ class DiscountedUCBSelector(UCBSelector):
         _, old_raw_n = self._stats[target]
         self._stats[target] = (new_r / new_n, old_raw_n + 1.0)
         self._total_n[s] = self._total_n.get(s, 0.0) + 1.0
+
+
+_OPS = frozenset({"<", "<=", ">", ">=", "==", "!="})
+
+
+@dataclass
+class PolicyRule:
+    """One IF-THEN rule produced by the LLM.
+
+    conditions: list of (feature_name, op, threshold) triples, e.g.
+        [("f1", ">=", 50.0), ("f4", "==", 0.0)]
+    heuristic_id: id of the heuristic to select when the rule fires.
+    """
+
+    conditions: list[tuple[str, str, float]] = field(default_factory=list)
+    heuristic_id: str = ""
+
+    def matches(self, features: TraceFeatures) -> bool:
+        """Return True iff every condition holds for the given features."""
+        for feat, op, thresh in self.conditions:
+            val = getattr(features, feat, None)
+            if val is None:
+                return False
+            if op == "<" and not (val < thresh):
+                return False
+            if op == "<=" and not (val <= thresh):
+                return False
+            if op == ">" and not (val > thresh):
+                return False
+            if op == ">=" and not (val >= thresh):
+                return False
+            if op == "==" and not (val == thresh):
+                return False
+            if op == "!=" and not (val != thresh):
+                return False
+        return True
+
+
+class LLMPolicySelector:
+    """Selector that executes LLM-induced IF-THEN policy rules (Nguyen 2026 / GECCO).
+
+    Rules are evaluated in insertion order; the first matching rule determines
+    the heuristic. When no rule matches or the rule's heuristic_id is absent
+    from the current pool, `fallback` is used. `update()` always delegates to
+    the fallback so it keeps learning throughout the main solve phase.
+
+    Call `set_features(features)` just before `select()` to inject the current
+    TraceFeatures; `lahc.py` does this automatically when this selector is
+    active.
+    """
+
+    def __init__(
+        self,
+        rules: list[PolicyRule],
+        fallback: HeuristicSelector,
+    ) -> None:
+        self.rules = rules
+        self.fallback = fallback
+        self._current_features: TraceFeatures | None = None
+
+    def set_features(self, features: TraceFeatures | None) -> None:
+        """Inject TraceFeatures from the current solver step before select()."""
+        self._current_features = features
+
+    def snapshot(self) -> dict[str, Any]:
+        return {"type": "llm_policy", "params": {"n_rules": len(self.rules)}}
+
+    def select(
+        self,
+        heuristics: list[Heuristic],
+        rng: random.Random,
+        state: SolverState | None = None,
+    ) -> Heuristic:
+        if self._current_features is not None and self.rules:
+            h_by_id = {h.id: h for h in heuristics}
+            for rule in self.rules:
+                if rule.matches(self._current_features) and (
+                    rule.heuristic_id in h_by_id
+                ):
+                    return h_by_id[rule.heuristic_id]
+        return self.fallback.select(heuristics, rng, state=state)
+
+    def update(
+        self,
+        heuristic: Heuristic,
+        reward: float,
+        state: SolverState | None = None,
+    ) -> None:
+        self.fallback.update(heuristic, reward, state=state)

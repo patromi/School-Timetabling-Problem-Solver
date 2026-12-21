@@ -1,6 +1,7 @@
 import math
 import random
 import time
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
@@ -36,6 +37,7 @@ from src.selectors import (
     UCBSelector,
 )
 from src.solve_log import SolveLogger
+from src.trace_collector import TraceCollector, TraceEntry, compute_features
 
 FULL = "full"
 INCREMENTAL = "incremental"
@@ -380,6 +382,7 @@ def run_lahc(  # noqa: C901 — solver loop; complexity is inherent to the algor
     llm_memory: bool = False,
     llm_memory_min_calls: int = MEMORY_MIN_CALLS,
     seed: int | None = None,
+    trace_collector: TraceCollector | None = None,
 ) -> tuple[Solution, int]:
     """Local search loop with a pluggable acceptance criterion.
 
@@ -539,6 +542,8 @@ def run_lahc(  # noqa: C901 — solver loop; complexity is inherent to the algor
         run_stats.first_feasible_step = 0
         run_stats.first_feasible_elapsed_s = 0.0
     open_perturbation: _OpenPerturbation | None = None
+    _trace_last_best_step: int = 0
+    _trace_success_window: deque[bool] = deque(maxlen=20)
 
     def close_perturbation() -> None:
         if logger is None or open_perturbation is None:
@@ -812,8 +817,31 @@ def run_lahc(  # noqa: C901 — solver loop; complexity is inherent to the algor
             _llm_stagnant = 0
 
         # --- main step ---
+        if trace_collector is not None:
+            _cc_tuple = (
+                evaluator.constraint_costs()
+                if evaluator is not None
+                else evaluate_constraint_costs(instance, current)
+            )
+            _trace_success_rate = (
+                sum(_trace_success_window) / len(_trace_success_window)
+                if _trace_success_window
+                else 0.0
+            )
+            _trace_features = compute_features(
+                iteration=step,
+                last_improvement_iter=_trace_last_best_step,
+                current_cost=current_cost,
+                best_cost=best_cost,
+                hard_violations=current_cost // INFEASIBILITY_WEIGHT,
+                constraint_costs={str(i): c for i, c in enumerate(_cc_tuple)},
+                recent_success_rate=_trace_success_rate,
+            )
+        else:
+            _trace_features = None
         solver_state = solver_state_now()
-
+        if hasattr(selector, "set_features"):
+            selector.set_features(_trace_features)
         heuristic = selector.select(selectable, rng, state=solver_state)
         move_failed = False
         move_start = time.perf_counter()
@@ -898,6 +926,7 @@ def run_lahc(  # noqa: C901 — solver loop; complexity is inherent to the algor
                 if current_cost < best_cost:
                     old_best_cost = best_cost
                     best, best_cost = current, current_cost
+                    _trace_last_best_step = step
                     run_stats.last_improvement_step = step
                     run_stats.last_improvement_elapsed_s = round(
                         time.monotonic() - t_start, 3
@@ -948,6 +977,19 @@ def run_lahc(  # noqa: C901 — solver loop; complexity is inherent to the algor
             ):
                 criterion.on_first_feasible(instance, current, rng, step, evaluator)
             selector.update(heuristic, reward, state=solver_state)
+            if trace_collector is not None and _trace_features is not None:
+                _trace_success_window.append(cost_change < 0)
+                trace_collector.record(
+                    TraceEntry(
+                        iteration=step,
+                        features=_trace_features,
+                        heuristic_id=heuristic.id,
+                        delta_cost=cost_change,
+                        accepted=accepted,
+                        current_cost=current_cost,
+                        best_cost=best_cost,
+                    )
+                )
             if (
                 llm_prune_calls
                 and heuristic.source != "manual"
