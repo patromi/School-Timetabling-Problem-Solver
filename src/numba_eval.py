@@ -20,6 +20,8 @@ from numpy.typing import NDArray
 
 from src.cost import Cost
 from src.evaluation_index import (
+    ConstraintPoints,
+    PointId,
     EVENT,
     EVENT_GROUP,
     RESOURCE,
@@ -2272,6 +2274,13 @@ class NumbaIncrementalEvaluator:
             minlength=self._compiled.n_constraints,
         )
         return tuple(int(x) for x in totals)
+
+    def point_costs(self) -> list[tuple[ConstraintPoints, PointId, int]]:
+        """Same as IncrementalEvaluator.point_costs (used by --lns violation).
+        Computed by a throwaway Python evaluator: correct, but not fast."""
+        from src.incremental import IncrementalEvaluator
+
+        return IncrementalEvaluator(self._instance, self.solution).point_costs()
 
     def busy_times(self, resource_ref: str) -> set[str]:
         r_i = self._compiled.res_id_to_idx.get(resource_ref)

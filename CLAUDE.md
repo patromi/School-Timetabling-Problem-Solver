@@ -162,6 +162,21 @@ Pracuj etapami. Przed rozpoczęciem etapu przedstaw krótki plan plików i inter
 > Naprawa `kempe_chain_move` (dwudzielny łańcuch, zdarzenia wielogodzinne) i szybszy `ruin_and_recreate`
 > działają zawsze, więc **wyniki sprzed scalenia (strojenie, test4) liczono na starym Kempem**.
 > Porównanie: `scripts/slurm_compare_ucb_variants.sh` (dostrojone vs `ucb-discounted` z `sa-lex`/`sa`).
+> **Cel: optimum na 13 instancjach (07.12.2026, `docs/cel_optimum.md`).** Rekordy i dolne ograniczenia:
+> `data/xhstt2014/best_known.csv` (na wszystkich 13 rekord = LB); wyniki `experiments.py` mają kolumny
+> `gap_to_lb` i `at_optimum`. LLM nakierowany na koszt miękki: wariant `b` po osiągnięciu planu
+> wykonalnego pokazuje najdroższe punkty naruszeń miękkich (zasób/zdarzenie/grupa z rozkładem zajętości;
+> `src/llm/violations.py`, koszt per punkt z krotnością = koszt ograniczenia), `rag` wybiera plik `kb/`
+> po dominującym typie miękkim. Wyzwalacze: `--llm-on-feasible` (raz przy pierwszym planie wykonalnym),
+> `--llm-feasible-period N` (co N iteracji w fazie wykonalnej). Heurystyka LLM bez poprawiającego
+> kandydata w `LLM_PRUNE_CALLS` = 300 wywołaniach jest usuwana (`--llm-prune-calls 0` wyłącza; decyzja
+> autora 07.12.2026, bo dostrojone UCB rozkłada wywołania prawie równo i bezużyteczna heurystyka
+> zabierała ~1/|pula| budżetu); licznik `llm_unproductive_dropped`.
+> Na BR-SA-00 każda z 6 klas ma lekcje we wszystkich 25 slotach, więc pojedyncze przesunięcie zawsze
+> tworzy kolizję; 28/28 przyjętych heurystyk R1 psuło plan wykonalny. Stąd: sekcja „Instance structure”
+> w prompcie (`helpers.full_resources`), funkcje `move_is_clash_free`/`swap_is_clash_free`/`swap_times`/
+> `resource_busy_slots` w sandboksie, wzorzec zamiany w `kb/`, a krok 4 przy wykonalnym wejściu odrzuca
+> heurystykę bez ani jednego wykonalnego wyniku w 30 wywołaniach.
 > pliki LLM (kod, replay, cache) idą do `--llm-dir` (domyślnie `<output>_llm/`), żeby nowy eksperyment
 > nie odtwarzał heurystyk ze starego. Audyt dowolnego korpusu: `scripts/audit_llm_corpus.py`.
 > Nowa heurystyka w UCB (`add_heuristic`) startuje z Q równym najlepszemu Q wypróbowanych heurystyk
@@ -179,6 +194,44 @@ Pracuj etapami. Przed rozpoczęciem etapu przedstaw krótki plan plików i inter
 > liczniki `llm_op_calls/improved/failures`. Na R1 (06–07.12.2026) heurystyki przechodziły 17/30
 > (a 4, b 6, rag 7 na 10), a operatory ruchów nie poprawiły planu ani razu (naprawiają tylko naruszenia
 > twarde, a dostrojony solver często dochodzi do planu wykonalnego przed pierwszą stagnacją).
+>
+> **LNS i wybór fragmentu przez LLM (08.12.2026, decyzja autora; `docs/plan_lns_2026-12-09.md`).**
+> `src/lns.py`: operator `lns_repair` (`LNS_HEURISTIC`) burzy fragment i odbudowuje go dokładnie,
+> przeszukiwaniem z nawrotami z odcinaniem gałęzi. Dolne ograniczenie obejmuje ClusterBusyTimes
+> i LimitIdleTimes, a koszt reszty ograniczeń jest zapasem w warunku odcięcia, więc odcinanie jest
+> poprawne na każdej instancji. Budżet węzłów, nie czasu, więc wynik zależy tylko od seeda. Działa
+> tylko na planie wykonalnym (inaczej ValueError). Domyślny fragment to 4 zasoby (z wagą ich kosztu)
+> × 2 dni. Nie jest w `MANUAL_HEURISTICS`; `experiments.py --lns none random` to wymiar macierzy
+> (kolumna `lns`). `--llm-variants frag` (`src/llm/fragment.py`): LLM pisze tylko
+> `choose_fragment(solution, instance, rng) -> list[int]`, a odbudowa jest stała. Ma własną 4-krokową
+> walidację, a strażnik (`GuardedApply(check=fragment_error)`) siedzi w `Heuristic.guard`. LLM
+> wywoływany jest tylko przy planie wykonalnym, więc potrzebuje `--llm-on-feasible` /
+> `--llm-feasible-period`. Na lokalnych optimach BR-SA-00 (koszt 52–76 po 300 tys. it.) LNS w 5 min
+> zszedł średnio do 44, a przy równym czasie solver + LNS dał średnio 38 wobec 62 samego solvera
+> (5 seedów).
+>
+> **Pamięć wyników wyboru fragmentu (15.12.2026, `--llm-memory`, domyślnie wyłączona; punkt (b)
+> planu LNS).** Dotyczy wariantów `frag`/`seed`. `run_lahc(llm_memory=True)` liczy dla każdego
+> choosera od LLM wywołania (także nieudane), poprawy i sumę spadku kosztu. Od drugiego wywołania
+> LLM prompt pokazuje kod i wyniki najlepszego i najgorszego (≥ 100 wywołań, po średnim spadku na
+> wywołanie) oraz ostatniego choosera z tego przebiegu (`fragment.select_memory`), z prośbą
+> o poprawioną wersję. Kod choosera niesie `Heuristic.code`. Replay z pamięcią ma osobny klucz
+> (`seed+mem`); pierwsze wywołanie ma prompt jak bez pamięci, więc trafia w ten sam cache. Kolumna
+> CSV `llm_memory` jest w kluczu `--resume`. Pełny eksperyment: `scripts/slurm_lns_llm_full.sh`
+> (bez LNS / random / adaptive na 13 instancjach, `seed` / `seed+mem` / `frag` na 4; budżet
+> w iteracjach), analiza `scripts/analyze_lns_llm.py`, schemat `docs/img/lns_llm.png`
+> (`scripts/diagram_lns_llm.py`). Wynik (15.12.2026, `data/results/lns_llm_full_2026-12-15/ANALIZA.md`):
+> LNS random pomaga tam, gdzie jest plan wykonalny; adaptive ≤ random; `seed` vs random 19/2/19
+> (wygrane z większego udziału LNS w budżecie, bo każdy chooser to osobne ramię UCB); pamięć szkodzi.
+>
+> **LNS wokół naruszeń (15.12.2026, issue #107, `--lns violation`, opcja).** Po 100 tys. it. koszt
+> po LNS random to w dużej części typy, których domyślny fragment nie widzi (PreferTimes,
+> LimitBusyTimes, AvoidUnavailableTimes, SpreadEvents, LinkEvents), a lekcja nie mogła zmienić dnia.
+> `violation_fragment` losuje punkt naruszenia miękkiego z wagą jego kosztu (z
+> `IncrementalEvaluator.point_costs()`, bez dodatkowej ewaluacji), bierze jego lekcje z ≤ 2 dni,
+> otwiera 1 dzień docelowy (najmniej zajęty dla zasobów fragmentu), dokłada wyrównanych partnerów
+> LinkEvents i lekcje o wspólnych zasobach (≤ 16). `rebuild(days=...)` pozwala umieszczać lekcje
+> w dniach docelowych; dolne ograniczenie bez zmian (zostaje poprawne, test z `prune=False`).
 
 Obecnie zaimplementowany pipeline to construct + Late Acceptance Hill Climbing (LAHC), czyli **etap
 przejściowy sprzed powyższej specyfikacji** — nie ma jeszcze selektora RL (Etap 6) ani generatora LLM

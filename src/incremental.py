@@ -210,6 +210,20 @@ class IncrementalEvaluator:
             totals[constraint_index] += cost
         return tuple(totals)
 
+    def point_costs(self) -> list[tuple[ConstraintPoints, PointId, int]]:
+        """Every point of application with a non-zero cost, as (its
+        constraint's resolved points, point id, cost), sorted by constraint
+        index and point id so a caller drawing from it stays reproducible
+        (the cache's own order depends on the history of moves). Read-only;
+        the costs are the ones `cost` sums, so they follow HSEval."""
+        points = self._index.constraint_points
+        return [
+            (points[ci], point, cost)
+            for (ci, point), cost in sorted(
+                self._point_cost.items(), key=lambda kv: (kv[0][0], str(kv[0][1]))
+            )
+        ]
+
     # ------------------------------------------------------------ mutation
 
     def _write(self, table: Table, key: Hashable, value: int) -> None:
