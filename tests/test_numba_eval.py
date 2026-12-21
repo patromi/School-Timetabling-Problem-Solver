@@ -2,7 +2,6 @@ import random
 from pathlib import Path
 
 import pytest
-from src.acceptance import LexicographicSAAcceptance
 from src.construct import build_greedy, build_initial
 from src.cost import evaluate_cost
 from src.evaluator_ref import evaluate_constraint_costs
@@ -19,7 +18,6 @@ from src.moves import (
 )
 from src.numba_eval import NumbaIncrementalEvaluator
 from src.parser import parse_archive
-from src.selectors import DiscountedUCBSelector
 
 FIXTURES = Path(__file__).parent / "fixtures"
 
@@ -168,3 +166,31 @@ def test_numba_best_common_start_matches_incremental() -> None:
             instance, solution, pair, current, ev_nb, random.Random(seed), max_probe=20
         )
         assert sol_nb.events == sol_inc.events
+
+
+def test_stamp_counters_go_past_the_int32_range() -> None:
+    """The evaluator's stamp counters keep growing for the whole run (tens per
+    iteration on instances with LinkEvents). Started just below 2**31, they
+    must count on past it, with costs still equal to the full evaluation."""
+    from src.evaluator_ref import evaluate_constraint_costs
+    from src.heuristics import MANUAL_HEURISTICS
+    from src.numba_eval import _ST_CTR, NumbaIncrementalEvaluator
+
+    instance = _instance("BrazilInstance1.xml")
+    solution = build_greedy(instance, random.Random(0))
+    evaluator = NumbaIncrementalEvaluator(instance, solution)
+    near = 2**31 - 3
+    evaluator._scratch_time[_ST_CTR, :4] = near
+    rng = random.Random(1)
+    pool = [h for h in MANUAL_HEURISTICS if h.incremental_safe and h.applicable is None]
+    for _ in range(80):
+        try:
+            candidate = rng.choice(pool).apply(solution, instance, rng)
+        except ValueError:
+            continue
+        evaluator.commit(candidate)
+        solution = candidate
+    assert int(evaluator._scratch_time[_ST_CTR, :4].max()) > 2**31
+    assert tuple(evaluator.constraint_costs()) == evaluate_constraint_costs(
+        instance, solution
+    )

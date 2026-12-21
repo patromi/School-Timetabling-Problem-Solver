@@ -130,6 +130,10 @@ _ST_TIME_EV = 1
 _ST_TIME_EV_CNT = 2
 _ST_USED_TIMES = 3
 _ST_CTR = 4
+# The _ST_CTR row holds stamp counters that only ever grow (several per
+# iteration on GR-PA-08 / NL-KP-05: ~20-35), and the stamp arrays store their
+# values. They are int64: as int32 they would wrap after ~65 million
+# iterations, and a wrapped stamp can match an old one and silently skip work.
 
 
 def _cost_fn_code(name: str) -> int:
@@ -695,8 +699,8 @@ def _point_cost_njit(  # noqa: C901
     c_spread_i32: NDArray[np.int32],
     c_res_masks: NDArray[np.uint8],
     pair_i32: NDArray[np.int32],
-    res_seen_stamp: NDArray[np.int32],
-    scratch_time: NDArray[np.int32],
+    res_seen_stamp: NDArray[np.int64],
+    scratch_time: NDArray[np.int64],
 ) -> int:
     ct = pt_i32[p, _PT_TYPE]
     c = pt_i32[p, _PT_CONSTRAINT]
@@ -1105,8 +1109,8 @@ def _rebuild_all_njit(
     c_spread_i32: NDArray[np.int32],
     c_res_masks: NDArray[np.uint8],
     pair_i32: NDArray[np.int32],
-    res_seen_stamp: NDArray[np.int32],
-    scratch_time: NDArray[np.int32],
+    res_seen_stamp: NDArray[np.int64],
+    scratch_time: NDArray[np.int64],
 ) -> tuple[int, int]:
     busy[:, :] = 0
     for k in range(n_occs):
@@ -1163,7 +1167,7 @@ def _collect_dirty_for_occ_njit(
     ev_points_flat: NDArray[np.int32],
     res_points_offsets: NDArray[np.int32],
     res_points_flat: NDArray[np.int32],
-    dirty_stamp: NDArray[np.int32],
+    dirty_stamp: NDArray[np.int64],
     dirty_list: NDArray[np.int32],
     d_st: int,
     n_dirty: int,
@@ -1247,16 +1251,16 @@ def _batch_probe_times_njit(  # noqa: C901
     c_spread_i32: NDArray[np.int32],
     c_res_masks: NDArray[np.uint8],
     pair_i32: NDArray[np.int32],
-    dirty_stamp: NDArray[np.int32],
+    dirty_stamp: NDArray[np.int64],
     dirty_list: NDArray[np.int32],
-    res_seen_stamp: NDArray[np.int32],
-    scratch_time: NDArray[np.int32],
+    res_seen_stamp: NDArray[np.int64],
+    scratch_time: NDArray[np.int64],
     pt_base_dev: NDArray[np.int64],
     pt_base_aux: NDArray[np.int32],
     pt_tg_off: NDArray[np.int32],
     probe_tg_vals: NDArray[np.int32],
     commit_best: bool,
-    outer_dirty_stamp: NDArray[np.int32],
+    outer_dirty_stamp: NDArray[np.int64],
     outer_d_st: int,
     outer_tx_pt_idx: NDArray[np.int32],
     outer_tx_pt_old_cost: NDArray[np.int64],
@@ -1671,12 +1675,12 @@ def _apply_time_changes_and_rescore_njit(
     c_spread_i32: NDArray[np.int32],
     c_res_masks: NDArray[np.uint8],
     pair_i32: NDArray[np.int32],
-    dirty_stamp: NDArray[np.int32],
+    dirty_stamp: NDArray[np.int64],
     dirty_list: NDArray[np.int32],
     tx_pt_idx: NDArray[np.int32],
     tx_pt_old_cost: NDArray[np.int64],
-    res_seen_stamp: NDArray[np.int32],
-    scratch_time: NDArray[np.int32],
+    res_seen_stamp: NDArray[np.int64],
+    scratch_time: NDArray[np.int64],
 ) -> tuple[int, int, int]:
     scratch_time[_ST_CTR, 3] += 1
     d_st = scratch_time[_ST_CTR, 3]
@@ -1820,12 +1824,12 @@ def _batch_probe_common_start_njit(  # noqa: C901
     c_spread_i32: NDArray[np.int32],
     c_res_masks: NDArray[np.uint8],
     pair_i32: NDArray[np.int32],
-    dirty_stamp: NDArray[np.int32],
+    dirty_stamp: NDArray[np.int64],
     dirty_list: NDArray[np.int32],
     tx_pt_idx: NDArray[np.int32],
     tx_pt_old_cost: NDArray[np.int64],
-    res_seen_stamp: NDArray[np.int32],
-    scratch_time: NDArray[np.int32],
+    res_seen_stamp: NDArray[np.int64],
+    scratch_time: NDArray[np.int64],
 ) -> int:
     for j in range(n_chg):
         chg_old_t[j] = occ_i32[_OCC_TIME, chg_k[j]]
@@ -2181,10 +2185,10 @@ class NumbaIncrementalEvaluator:
             (max(1, c.n_resources), max(1, c.n_times)), dtype=np.int32
         )
         self._point_cost = np.zeros(max(1, c.n_points), dtype=np.int64)
-        self._dirty_stamp = np.zeros(max(1, c.n_points), dtype=np.int32)
+        self._dirty_stamp = np.zeros(max(1, c.n_points), dtype=np.int64)
         self._dirty_list = np.empty(max(1, c.n_points), dtype=np.int32)
-        self._res_seen_stamp = np.zeros(max(1, c.n_resources), dtype=np.int32)
-        self._scratch_time = np.zeros((5, max(4, c.n_times)), dtype=np.int32)
+        self._res_seen_stamp = np.zeros(max(1, c.n_resources), dtype=np.int64)
+        self._scratch_time = np.zeros((5, max(4, c.n_times)), dtype=np.int64)
 
         self._chg_k = np.empty(max(1, n_occs), dtype=np.int32)
         self._chg_new_t = np.empty(max(1, n_occs), dtype=np.int32)
@@ -2200,7 +2204,7 @@ class NumbaIncrementalEvaluator:
         self._probe_tg_vals = np.zeros(c.probe_tg_buf_size, dtype=np.int32)
         self._probe_cand_buf = np.empty(max(1, c.n_times), dtype=np.int32)
 
-        self._outer_dirty_stamp = np.zeros(max(1, c.n_points), dtype=np.int32)
+        self._outer_dirty_stamp = np.zeros(max(1, c.n_points), dtype=np.int64)
         self._outer_d_st = 0
         self._outer_tx_pt_idx = np.empty(max(1, c.n_points), dtype=np.int32)
         self._outer_tx_pt_old_cost = np.empty(max(1, c.n_points), dtype=np.int64)
@@ -3265,10 +3269,10 @@ class NumbaIncrementalEvaluator:
         other._point_cost = self._point_cost.copy()
         other._infeasibility = self._infeasibility
         other._objective = self._objective
-        other._dirty_stamp = np.zeros(max(1, c.n_points), dtype=np.int32)
+        other._dirty_stamp = np.zeros(max(1, c.n_points), dtype=np.int64)
         other._dirty_list = np.empty(max(1, c.n_points), dtype=np.int32)
-        other._res_seen_stamp = np.zeros(max(1, c.n_resources), dtype=np.int32)
-        other._scratch_time = np.zeros((5, max(4, c.n_times)), dtype=np.int32)
+        other._res_seen_stamp = np.zeros(max(1, c.n_resources), dtype=np.int64)
+        other._scratch_time = np.zeros((5, max(4, c.n_times)), dtype=np.int64)
         other._chg_k = np.empty(max(1, self._n_occs), dtype=np.int32)
         other._chg_new_t = np.empty(max(1, self._n_occs), dtype=np.int32)
         other._chg_old_t = np.empty(max(1, self._n_occs), dtype=np.int32)
@@ -3283,7 +3287,7 @@ class NumbaIncrementalEvaluator:
         other._pt_tg_off = np.zeros(max(1, c.n_points), dtype=np.int32)
         other._probe_tg_vals = np.zeros(c.probe_tg_buf_size, dtype=np.int32)
         other._probe_cand_buf = np.empty(max(1, c.n_times), dtype=np.int32)
-        other._outer_dirty_stamp = np.zeros(max(1, c.n_points), dtype=np.int32)
+        other._outer_dirty_stamp = np.zeros(max(1, c.n_points), dtype=np.int64)
         other._outer_d_st = 0
         other._outer_tx_pt_idx = np.empty(max(1, c.n_points), dtype=np.int32)
         other._outer_tx_pt_old_cost = np.empty(max(1, c.n_points), dtype=np.int64)
