@@ -1,6 +1,6 @@
 """Postęp i wyniki przebiegów scripts/mip_lns.py; działa też w trakcie liczenia.
 
-    uv run python scripts/mip_lns_summary.py data/results/mip_lns_nl03
+    uv run python scripts/mip_lns_summary.py data/results/mip_lns_nl03_v2
 
 Zapisuje runs.csv (jeden wiersz na przebieg) i summary.md w katalogu wyników.
 Sam plan sprawdza HSEval: scripts/verify_saved_xml.py <katalog>/xml.
@@ -24,13 +24,17 @@ RECORDS = {
 
 def read_run(path: Path) -> dict[str, object] | None:
     last, half, borrowed, moves, mip_s = None, None, False, 0, None
+    start = None
     with path.open(encoding="utf-8") as lines:
         for line in lines:
             try:
                 entry = json.loads(line)
             except ValueError:
                 continue  # half-written last line
+            if entry["event"] == "solver":
+                continue  # the start plan is still being built
             last = entry
+            start = entry.get("start_iterations", start)
             mip_s = entry.get("mip_s", mip_s)
             if entry["elapsed_s"] <= entry["budget_s"] / 2:
                 half = entry
@@ -44,6 +48,7 @@ def read_run(path: Path) -> dict[str, object] | None:
         "instance": instance,
         "lns": lns,
         "mip_s": mip_s,
+        "start_iterations": start,
         "seed": int(seed.removeprefix("seed")),
         "missing": last["best_missing"],
         "soft": last["best_soft"],
@@ -61,8 +66,9 @@ def main() -> None:
     logs = [*folder.glob("logs/*.jsonl"), *folder.glob("bez_mip/logs/*.jsonl")]
     found = [read_run(p) for p in sorted(logs)]
     runs = [r for r in found if r is not None]
+    print(f"Przebiegi: {len(found)}, z planem startowym: {len(runs)}")
     if not runs:
-        sys.exit(f"Brak logów w {folder / 'logs'}")
+        sys.exit("Żaden przebieg nie ma jeszcze planu startowego.")
     with (folder / "runs.csv").open("w", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(f, fieldnames=list(runs[0]))
         writer.writeheader()
@@ -70,14 +76,18 @@ def main() -> None:
 
     groups = defaultdict(list)
     for r in runs:
-        groups[r["instance"], "tak" if r["mip_s"] else "nie", r["lns"]].append(r)
+        start_name = f"{r['start_iterations']:,}".replace(",", " ")
+        groups[
+            r["instance"], "tak" if r["mip_s"] else "nie", start_name, r["lns"]
+        ].append(r)
     out = [
-        "| instancja | MIP | LNS | wykonalne | najlepszy | mediana wykonalnych "
+        "| instancja | MIP | start (it.) | LNS | wykonalne "
+        "| najlepszy | mediana wykonalnych "
         "| mediana w połowie czasu "
         "| najmniej brakujących grup | godziny | rekord |",
-        "|---|---|---|---|---|---|---|---|---|---|",
+        "|---|---|---|---|---|---|---|---|---|---|---|",
     ]
-    for (instance, mip, lns), group in sorted(groups.items()):
+    for (instance, mip, start, lns), group in sorted(groups.items()):
         soft = [r["soft"] for r in group if r["missing"] == 0]
         early = [r["soft_half"] for r in group if r["missing_half"] == 0]
         middle_early = round(statistics.median(early)) if early else "-"
@@ -85,7 +95,7 @@ def main() -> None:
         best = min(soft) if soft else "-"
         middle = round(statistics.median(soft)) if soft else "-"
         out.append(
-            f"| {instance} | {mip} | {lns} | {len(soft)}/{len(group)} "
+            f"| {instance} | {mip} | {start} | {lns} | {len(soft)}/{len(group)} "
             f"| {best} | {middle} "
             f"| {middle_early} "
             f"| {min(r['missing'] for r in group)} "

@@ -271,7 +271,7 @@ Pracuj etapami. Przed rozpoczęciem etapu przedstaw krótki plan plików i inter
 > (test), nieobsługiwany typ ograniczenia → `NotImplementedError` (działa m.in. na NL-KP-03/05/09,
 > UK-SP-06, FI-*, GR-H1-97). Plan niewykonalny: lekcje łamiące twarde są wyjmowane i układane od nowa.
 > `scripts/mip_lns.py` łączy to z solverem i LNS, `scripts/slurm_mip_lns.sh` to 192 przebiegi na
-> NL-KP-03 (144 z MIP, 48 bez: `--no-mip`; cel: rekord 101). Lokalnie 5735 → 3025 w 20 min, potem prawie stoi. To matheurystyka poza
+> NL-KP-03 (144 z MIP, 48 bez: `--no-mip`; plan startowy po 300 tys. albo 5 mln it.; cel: rekord 101). Lokalnie 5735 → 3025 w 20 min, potem prawie stoi. To matheurystyka poza
 > pierwotną architekturą (bez selektora RL i LLM), w pracy opisać jako osobne rozszerzenie.
 
 Obecnie zaimplementowany pipeline to construct + Late Acceptance Hill Climbing (LAHC), czyli **etap

@@ -36,7 +36,7 @@ sys.path.insert(0, str(ROOT))
 # ruff: noqa: E402 — sys.path above
 from src.acceptance import LexicographicSAAcceptance
 from src.construct import build_greedy
-from src.evaluator_ref import evaluate_cost_components
+from src.evaluator_ref import INFEASIBILITY_WEIGHT, evaluate_cost_components
 from src.heuristics import MANUAL_HEURISTICS, Heuristic
 from src.lahc import run_lahc
 from src.lns import (
@@ -80,6 +80,7 @@ def run_solver(
     iterations: int,
     p0_soft: float = 0.30,
     max_seconds: float | None = None,
+    on_progress: Callable[[int, int], None] | None = None,
 ) -> Solution:
     """The solver of experiments.py: ucb-discounted + sa-lex, no tuning."""
     best, _ = run_lahc(
@@ -94,6 +95,9 @@ def run_solver(
         ),
         idle_limit=IDLE_LIMIT,
         perturbations=False,
+        on_progress=on_progress,
+        progress_every=iterations,
+        progress_seconds=600.0,
         heuristics=[*MANUAL_HEURISTICS, *LNS[lns]()],
     )
     return best
@@ -142,6 +146,7 @@ class Search:
         self.log(
             "resume" if resumed else "start",
             mip_s=0 if args.no_mip else args.mip_seconds,
+            start_iterations=args.start_iterations,
         )
         self.save()
 
@@ -164,8 +169,21 @@ class Search:
                 max_seconds=self.budget - self.elapsed
                 if args.no_mip
                 else self.budget / 3,
+                on_progress=self._log_solver,
             )
         return Plan(self.index, solution, unscheduled_lessons(self.index, solution))
+
+    def _log_solver(self, iteration: int, cost: int) -> None:
+        """A start plan can take hours: a sign of life every 10 minutes."""
+        entry = {
+            "event": "solver",
+            "elapsed_s": round(self.elapsed, 1),
+            "iteration": iteration,
+            "hard": cost // INFEASIBILITY_WEIGHT,
+            "soft": cost % INFEASIBILITY_WEIGHT,
+        }
+        self.log_file.write(json.dumps(entry) + "\n")
+        self.log_file.flush()
 
     def _plan_from(self, state: dict) -> Plan:  # type: ignore[type-arg]
         solution = parse_solution_groups(state["xml"])[0].solutions[0]
