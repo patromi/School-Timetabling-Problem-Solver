@@ -24,7 +24,7 @@ RECORDS = {
 
 def read_run(path: Path) -> dict[str, object] | None:
     last, half, borrowed, moves, mip_s = None, None, False, 0, None
-    start = None
+    start, start_hours = None, None
     with path.open(encoding="utf-8") as lines:
         for line in lines:
             try:
@@ -35,6 +35,7 @@ def read_run(path: Path) -> dict[str, object] | None:
                 continue  # the start plan is still being built
             last = entry
             start = entry.get("start_iterations", start)
+            start_hours = entry.get("start_hours", start_hours)
             mip_s = entry.get("mip_s", mip_s)
             if entry["elapsed_s"] <= entry["budget_s"] / 2:
                 half = entry
@@ -48,7 +49,8 @@ def read_run(path: Path) -> dict[str, object] | None:
         "instance": instance,
         "lns": lns,
         "mip_s": mip_s,
-        "start_iterations": start,
+        "start_iterations": start if start_hours is None else None,
+        "start_hours": start_hours,
         "seed": int(seed.removeprefix("seed")),
         "missing": last["best_missing"],
         "soft": last["best_soft"],
@@ -76,12 +78,15 @@ def main() -> None:
 
     groups = defaultdict(list)
     for r in runs:
-        start_name = f"{r['start_iterations']:,}".replace(",", " ")
+        if r["start_hours"] is not None:
+            start_name = f"{r['start_hours']:g} h"
+        else:
+            start_name = f"{r['start_iterations']:,} it.".replace(",", " ")
         groups[
             r["instance"], "tak" if r["mip_s"] else "nie", start_name, r["lns"]
         ].append(r)
     out = [
-        "| instancja | MIP | start (it.) | LNS | wykonalne "
+        "| instancja | MIP | start | LNS | wykonalne "
         "| najlepszy | mediana wykonalnych "
         "| mediana w połowie czasu "
         "| najmniej brakujących grup | godziny | rekord |",

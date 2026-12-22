@@ -17,6 +17,10 @@
 Grupa kontrolna `--no-mip`: ten sam czas, ale tylko krok 1 powtarzany od nowa
 z innym planem zachłannym; zostaje najlepszy plan. Nie korzysta z cudzych planów.
 
+Jeden długi start: `--start-hours H` zamiast `--start-iterations`. Solver liczy
+H godzin i chłodzi się według czasu, więc kończy zimny niezależnie od szybkości.
+Z `--no-mip` i H równym `--hours` cały czas to jeden przebieg solvera.
+
 Pliki w katalogu wyników: `xml/` najlepszy plan wykonalny, `state/` stan do
 wznowienia (ponowne uruchomienie liczy dalej), `logs/` JSONL.
 """
@@ -68,6 +72,7 @@ LNS: dict[str, Callable[[], list[Heuristic]]] = {
     "violation": lambda: [VIOLATION_LNS_HEURISTIC],
 }
 SOLVER = "solver"
+UNLIMITED = 10**12  # iterations of a start plan limited by time only
 MIN_SIZE, MAX_SIZE = 20.0, 1500.0
 IDLE_LIMIT = 6000  # stagnation buckets of the selector state, as in experiments.py
 
@@ -81,8 +86,19 @@ def run_solver(
     p0_soft: float = 0.30,
     max_seconds: float | None = None,
     on_progress: Callable[[int, int], None] | None = None,
+    cool_by_time: bool = False,
 ) -> Solution:
-    """The solver of experiments.py: ucb-discounted + sa-lex, no tuning."""
+    """The solver of experiments.py: ucb-discounted + sa-lex, no tuning.
+
+    With `cool_by_time` the temperature follows `max_seconds`, not `iterations`.
+    """
+    if cool_by_time:
+        assert max_seconds is not None
+        acceptance = LexicographicSAAcceptance(time_budget=max_seconds, p0_soft=p0_soft)
+    else:
+        acceptance = LexicographicSAAcceptance(
+            iteration_budget=iterations, p0_soft=p0_soft
+        )
     best, _ = run_lahc(
         instance,
         start,
@@ -90,9 +106,7 @@ def run_solver(
         max_iterations=iterations,
         max_seconds=max_seconds,
         selector=DiscountedUCBSelector(),
-        acceptance=LexicographicSAAcceptance(
-            iteration_budget=iterations, p0_soft=p0_soft
-        ),
+        acceptance=acceptance,
         idle_limit=IDLE_LIMIT,
         perturbations=False,
         on_progress=on_progress,
@@ -147,6 +161,7 @@ class Search:
             "resume" if resumed else "start",
             mip_s=0 if args.no_mip else args.mip_seconds,
             start_iterations=args.start_iterations,
+            start_hours=args.start_hours,
         )
         self.save()
 
@@ -160,16 +175,21 @@ class Search:
             groups = parse_solution_groups(args.plan.read_text(encoding="utf-8-sig"))
             solution = groups[0].solutions[0]
         else:
+            by_time = args.start_hours is not None
+            left = max(1.0, self.budget - self.elapsed)
+            if by_time:
+                limit = min(left, args.start_hours * 3600.0)
+            else:
+                limit = left if args.no_mip else self.budget / 3
             solution = run_solver(
                 self.instance,
                 build_greedy(self.instance, self.rng),
                 self.rng,
                 args.lns,
-                args.start_iterations,
-                max_seconds=self.budget - self.elapsed
-                if args.no_mip
-                else self.budget / 3,
+                UNLIMITED if by_time else args.start_iterations,
+                max_seconds=limit,
                 on_progress=self._log_solver,
+                cool_by_time=by_time,
             )
         return Plan(self.index, solution, unscheduled_lessons(self.index, solution))
 
@@ -377,6 +397,9 @@ def main() -> None:
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--hours", type=float, default=1.0)
     parser.add_argument("--start-iterations", type=int, default=300_000)
+    parser.add_argument(
+        "--start-hours", type=float, help="jeden długi start, chłodzony według czasu"
+    )
     parser.add_argument("--solver-iterations", type=int, default=20_000)
     parser.add_argument("--solver-seconds", type=float, default=120.0)
     parser.add_argument("--mip-seconds", type=float, default=30.0)
