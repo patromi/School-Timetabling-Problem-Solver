@@ -266,6 +266,14 @@ Pracuj etapami. Przed rozpoczęciem etapu przedstaw krótki plan plików i inter
 > wolnych slotów, więc ich pula, start i wyniki są bez zmian. `split_resize` zachowuje salę lekcji
 > (wcześniej ją gubił, a żaden ruch jej nie przywracał).
 
+> **LNS z MIP (22.12.2026, issue #107, opcja, `uv sync --extra mip`).** `src/lns_mip.py`: fragment
+> 50-300 lekcji z całego tygodnia układa HiGHS (reszta planu stała); zysk modelu = zysk ewaluatora
+> (test), nieobsługiwany typ ograniczenia → `NotImplementedError` (działa m.in. na NL-KP-03/05/09,
+> UK-SP-06, FI-*, GR-H1-97). Plan niewykonalny: lekcje łamiące twarde są wyjmowane i układane od nowa.
+> `scripts/mip_lns.py` łączy to z solverem i LNS, `scripts/slurm_mip_lns.sh` to 192 przebiegi na
+> NL-KP-03 (cel: rekord 101). Lokalnie 5735 → 3025 w 20 min, potem prawie stoi. To matheurystyka poza
+> pierwotną architekturą (bez selektora RL i LLM), w pracy opisać jako osobne rozszerzenie.
+
 Obecnie zaimplementowany pipeline to construct + Late Acceptance Hill Climbing (LAHC), czyli **etap
 przejściowy sprzed powyższej specyfikacji** — nie ma jeszcze selektora RL (Etap 6) ani generatora LLM
 (Etap 7); akceptacja kandydatów działa wg reguły LAHC (Burke & Bykov), nie symulowanego wyżarzania z
