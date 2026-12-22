@@ -14,6 +14,9 @@
    Gdy i to nie pomoże, wracamy do najlepszego planu, a po `--share-after`
    czasu do jednego z 5 najlepszych planów wszystkich przebiegów tej instancji.
 
+Grupa kontrolna `--no-mip`: ten sam czas, ale tylko krok 1 powtarzany od nowa
+z innym planem zachłannym; zostaje najlepszy plan. Nie korzysta z cudzych planów.
+
 Pliki w katalogu wyników: `xml/` najlepszy plan wykonalny, `state/` stan do
 wznowienia (ponowne uruchomienie liczy dalej), `logs/` JSONL.
 """
@@ -136,7 +139,10 @@ class Search:
         if not resumed:
             self.plan = self._first_plan()
         self.best = self.plan
-        self.log("resume" if resumed else "start")
+        self.log(
+            "resume" if resumed else "start",
+            mip_s=0 if args.no_mip else args.mip_seconds,
+        )
         self.save()
 
     @property
@@ -155,7 +161,9 @@ class Search:
                 self.rng,
                 args.lns,
                 args.start_iterations,
-                max_seconds=self.budget / 3,
+                max_seconds=self.budget - self.elapsed
+                if args.no_mip
+                else self.budget / 3,
             )
         return Plan(self.index, solution, unscheduled_lessons(self.index, solution))
 
@@ -320,9 +328,22 @@ class Search:
         self.plan = self._plan_from(state)
         self.log("restart", source=name, source_cost=cost)
 
+    def multistart(self) -> None:
+        """--no-mip: the whole solver run again from a new greedy plan."""
+        self.calls += 1
+        began = time.monotonic()
+        self.plan = self._first_plan()
+        improved = self.plan.cost < self.best.cost
+        if improved:
+            self.best = self.plan
+        seconds = round(time.monotonic() - began, 1)
+        self.log("move", move="multistart", seconds=seconds, accepted=improved)
+        self.save()
+
     def run(self) -> None:
+        step = self.multistart if self.args.no_mip else self.step
         while self.elapsed < self.budget:
-            self.step()
+            step()
         self.save()
         self.log("end")
 
@@ -346,6 +367,7 @@ def main() -> None:
     parser.add_argument("--patience", type=int, default=30)
     parser.add_argument("--worsening", type=float, default=0.01)
     parser.add_argument("--share-after", type=float, default=0.5)
+    parser.add_argument("--no-mip", action="store_true", help="grupa kontrolna")
     parser.add_argument("--moves", nargs="+", default=[*sorted(CHOOSERS), SOLVER])
     search = Search(parser.parse_args())
     search.run()

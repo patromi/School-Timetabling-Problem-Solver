@@ -9,16 +9,20 @@
 # Pierwsza połowa czasu: przebiegi niezależne, więc można porównywać LNS.
 # Druga połowa: przebieg w stagnacji może wziąć jeden z 5 najlepszych planów.
 #
-# 192 przebiegi = 4 LNS × 48 seedów; 1 przebieg = 1 proces = 1 wątek.
+# Grupa kontrolna bez MIP (katalog bez_mip/): te same 4 LNS i ten sam czas, ale
+# solver startuje w kółko od nowa i zostaje najlepszy plan.
+#
+# 192 przebiegi = 4 LNS × (36 seedów z MIP + 12 bez MIP);
+# 1 przebieg = 1 proces = 1 wątek.
 #
 # Próba (kilkanaście minut):
-#   EXP_HOURS=0.15 EXP_START_ITERS=5000 EXP_SEEDS="0 1 2" \
+#   EXP_HOURS=0.15 EXP_START_ITERS=5000 EXP_SEEDS="0 1 2" EXP_SEEDS_NO_MIP="0" \
 #   EXP_OUT=data/results/mip_lns_proba \
-#   sbatch -A inz_school_tt -t 00:40:00 -c 12 --mem=32G --export=ALL scripts/slurm_mip_lns.sh
+#   sbatch -A inz_school_tt -t 00:40:00 -c 16 --mem=32G --export=ALL scripts/slurm_mip_lns.sh
 # Całość (z katalogu repo):
 #   sbatch -A inz_school_tt scripts/slurm_mip_lns.sh
 # Postęp w trakcie:
-#   uv run python scripts/mip_lns_summary.py data/results/mip_lns_nl03_3d
+#   uv run python scripts/mip_lns_summary.py data/results/mip_lns_nl03
 # Inne instancje, które obsługuje model: EXP_INSTANCES="NL-KP-05 NL-KP-09 UK-SP-06"
 # (przebiegów jest instancje × LNS × seedy, dobierz EXP_SEEDS do 192 wątków).
 # Ponowne zlecenie z tym samym EXP_OUT wznawia przebiegi z zapisanego stanu;
@@ -41,10 +45,11 @@ cd "$PROJ" || exit 1
 
 LNS="${EXP_LNS:-none random adaptive violation}"
 INSTANCES="${EXP_INSTANCES:-NL-KP-03}"
-SEEDS="${EXP_SEEDS:-$(seq -s ' ' 0 47)}"
+SEEDS="${EXP_SEEDS:-$(seq -s ' ' 0 35)}"
+SEEDS_NO_MIP="${EXP_SEEDS_NO_MIP-$(seq -s ' ' 0 11)}"
 HOURS="${EXP_HOURS:-70}"
 START_ITERS="${EXP_START_ITERS:-300000}"
-OUT="${EXP_OUT:-data/results/mip_lns_nl03_3d}"
+OUT="${EXP_OUT:-data/results/mip_lns_nl03}"
 
 # biblioteki numeryczne nie mogą dokładać własnych wątków
 export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 \
@@ -62,7 +67,7 @@ PY=.venv/bin/python
 mkdir -p "$OUT/out"
 note() { echo "$(date): $*" | tee -a "$OUT/run_info.txt"; }
 note "start na $(hostname), job ${SLURM_JOB_ID:-lokalnie}, commit $(git rev-parse HEAD)"
-note "instancje: $INSTANCES; LNS: $LNS; seedy: $SEEDS; godziny: $HOURS; start: $START_ITERS it."
+note "instancje: $INSTANCES; LNS: $LNS; seedy: $SEEDS; seedy bez MIP: $SEEDS_NO_MIP; godziny: $HOURS; start: $START_ITERS it."
 git diff HEAD > "$OUT/code_uncommitted.patch"
 
 # Jeden krótki przebieg najpierw: numba zapisuje skompilowany kod do cache,
@@ -81,9 +86,17 @@ run() {  # instancja, LNS, seed
         || note "BŁĄD: $1 $2 seed $3 (zob. out/$1_$2_$3.txt)"
 }
 
+run_no_mip() {  # instancja, LNS, seed
+    "$PY" scripts/mip_lns.py "$1" "$OUT/bez_mip" --no-mip --lns "$2" --seed "$3" \
+        --hours "$HOURS" --start-iterations "$START_ITERS" \
+        > "$OUT/out/bez_mip_$1_$2_$3.txt" 2>&1 \
+        || note "BŁĄD: bez MIP $1 $2 seed $3 (zob. out/bez_mip_$1_$2_$3.txt)"
+}
+
 for lns in $LNS; do
     for instance in $INSTANCES; do
         for seed in $SEEDS; do run "$instance" "$lns" "$seed" & done
+        for seed in $SEEDS_NO_MIP; do run_no_mip "$instance" "$lns" "$seed" & done
     done
 done
 note "uruchomione przebiegi: $(jobs -rp | wc -l)"
